@@ -1032,6 +1032,13 @@ scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No re
   that found the previous shader 300-770 -> ~30/frame; pipeline lookaside hits ~80 % of draws, depth state ~97 %;
   texture views made 8-114 -> ~1/frame. `WWHD_LOOKASIDE=0` turns all three off; `WWHD_VERIFY_SHADER_GEN=1` not run.
 
+### 2026-11-29: encoding trims (Metal; on by default; play-tested: picture fine)
+- `q_raster` skips a raster record identical to the pass's previous one (reset when a pass begins); the encoding
+  thread publishes its progress every 16 records, at a batch's end and before blocks / pass begin / pass end.
+- A/B (`WWHD_ENCODE_TRIM_AB=1`, 10 on / 11 off windows at ~3,350 draws/frame): records 4.83 -> 3.89/draw (~3,100
+  raster records skipped/frame), encoding thread busy 0.959 -> 0.933 us/draw, render thread 1.658 -> 1.635 us/draw,
+  CPU % per draw the same, mJ ~1 % lower (noise), render-thread waits unchanged. `WWHD_ENCODE_TRIM=0` turns them off.
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.

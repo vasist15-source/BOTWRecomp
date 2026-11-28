@@ -433,6 +433,9 @@ void wait_idle() {
 // it waits for it (encode_handoff.h; WWHD_ENCODE_SPIN=1: the old spinning hand-off, WWHD_ENCODE_AB=1:
 // both in turn, see ab_frame).
 // WWHD_ENCODE_THREAD=0: every call is made at once on the render thread, as before.
+bool enc_trim_on();  // (encoding trims, below)
+static RasterState g_q_raster;         // render thread: the last raster record queued in this pass
+static bool g_q_raster_valid = false;  // (reset when a pass begins)
 namespace {
 enum : uint16_t { EQ_WRAP = 1, EQ_BEGIN, EQ_END, EQ_PIPE, EQ_DSS, EQ_RASTER, EQ_TEX, EQ_SMP, EQ_BUF, EQ_BUFOFF, EQ_BYTES, EQ_DRAW,
                   EQ_DRAWIDX, EQ_BARRIER, EQ_VIS, EQ_BLOCK, EQ_NOP };
@@ -453,7 +456,7 @@ uint64_t g_eq_wlocal = 0;            // render thread: written, maybe not yet pu
 bool g_eq_direct_draw = false;       // render thread: this draw needs direct mode (capture, pass timing)
 std::atomic<uint64_t> g_eq_syncs{0}, g_eq_records{0}, g_eq_enc_cpu_ns{0}, g_eq_sync_ns{0};
 // never reset (A/B windows): g_eq_enc_cpu_ns, g_eq_syncs, g_eq_sync_ns
-std::atomic<uint64_t> g_eq_enc_ticks_all{0}, g_eq_syncs_all{0}, g_eq_sync_ns_all{0};
+std::atomic<uint64_t> g_eq_enc_ticks_all{0}, g_eq_syncs_all{0}, g_eq_sync_ns_all{0}, g_eq_records_all{0};
 mach_port_t g_eq_thread_port = MACH_PORT_NULL;  // the encoding thread (its CPU time, for reports)
 uint64_t g_eq_frame = 0;             // encoding thread: frame of the latest pass (new command buffers)
 
@@ -608,6 +611,8 @@ void eq_thread_main() {
         bool sleeping;
         const uint64_t w = g_eq->next(r, sleeping);  // caught up: sleeps until woken (spinning mode: spins first)
         const uint64_t c0 = mach_absolute_time();
+        const uint32_t every = enc_trim_on() ? 16 : 1;  // records per progress store (encoding trims)
+        uint32_t pending = 0;
         @autoreleasepool {
             while (r < w) {
                 const uint64_t off = r % kEqRing;
@@ -616,12 +621,23 @@ void eq_thread_main() {
                     r += kEqRing - off;
                     continue;
                 }
+                // records that can wait (blocks, pass begin and end: command buffers, commits): the progress
+                // before them is published first, so a render thread waiting for it isn't held behind them
+                if (pending && (h->type == EQ_BLOCK || h->type == EQ_BEGIN || h->type == EQ_END)) {
+                    pending = 0;
+                    g_eq->done(r, sleeping);
+                }
                 eq_exec(h->type, (const uint8_t*)(h + 1));
                 r += h->size;
-                // published per record: the render thread's sync and space checks see progress at once
-                g_eq->done(r, sleeping);
+                // published per record (encoding trims: every 16 and at the batch's end): the render thread's
+                // sync and space checks see the progress
+                if (++pending >= every) {
+                    pending = 0;
+                    g_eq->done(r, sleeping);
+                }
             }
         }
+        if (pending) g_eq->done(r, sleeping);
         g_eq->batch_done(r, sleeping);  // wakes a render thread waiting for these records
         const uint64_t ticks = mach_absolute_time() - c0;
         g_eq_enc_cpu_ns += ticks;  // ticks (enc_report)
@@ -671,6 +687,7 @@ uint8_t* eq_reserve(uint32_t size) {
 void eq_publish(handoff::Rec kind) {
     g_eq->publish(g_eq_wlocal, kind);
     g_eq_records++;
+    g_eq_records_all.fetch_add(1, std::memory_order_relaxed);
 }
 handoff::Rec rec_kind(uint16_t type) {
     switch (type) {
@@ -818,6 +835,7 @@ id<MTLCommandBuffer> probe_commit() {
 }
 
 void q_begin_pass(MTLRenderPassDescriptor* rp) {
+    g_q_raster_valid = false;  // the new encoder has none of it set
     if (eq_direct()) {
         R.enc = [command_buffer() renderCommandEncoderWithDescriptor:rp];
         g_pass_open = R.enc != nil;
@@ -857,7 +875,27 @@ void q_end_pass() {
 }
 void q_pipeline(id<MTLRenderPipelineState> p) { EqObj o{(__bridge_retained void*)p}; eq_submit(EQ_PIPE, &o, sizeof o); }
 void q_depth_state(id<MTLDepthStencilState> d) { EqObj o{(__bridge_retained void*)d}; eq_submit(EQ_DSS, &o, sizeof o); }
-void q_raster(const RasterState& r) { eq_submit(EQ_RASTER, &r, sizeof r); }
+// Encoding trims (WWHD_ENCODE_TRIM=0: off; WWHD_ENCODE_TRIM_AB=1 alternates, [enctrim-ab]): a raster record the
+// same as the pass's previous one is not queued (eq_apply_raster would set nothing: the state it keeps is the
+// same after either), and the encoding thread publishes its progress every 16 records (and before records
+// that can wait) instead of after each. Render thread writes it; the encoding thread reads it per batch.
+static std::atomic<bool> g_enc_trim{[] { const char* e = getenv("WWHD_ENCODE_TRIM"); return !e || strcmp(e, "0") != 0; }()};
+bool enc_trim_on() { return g_enc_trim.load(std::memory_order_relaxed); }
+void enc_trim_set(bool on) { g_enc_trim.store(on, std::memory_order_relaxed); }
+std::atomic<uint64_t> g_raster_skipped_all{0};
+void q_raster(const RasterState& r) {
+    if (g_enc_trim.load(std::memory_order_relaxed)) {
+        if (g_q_raster_valid && !memcmp(&g_q_raster, &r, sizeof r)) {
+            g_raster_skipped_all.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        g_q_raster = r;
+        g_q_raster_valid = true;
+    } else {
+        g_q_raster_valid = false;
+    }
+    eq_submit(EQ_RASTER, &r, sizeof r);
+}
 void q_texture(bool vertex, id<MTLTexture> t, uint32_t i) { EqBind b{vertex, i, (__bridge_retained void*)t, 0}; eq_submit(EQ_TEX, &b, sizeof b); }
 void q_sampler(bool vertex, id<MTLSamplerState> s, uint32_t i) { EqBind b{vertex, i, (__bridge_retained void*)s, 0}; eq_submit(EQ_SMP, &b, sizeof b); }
 void q_buffer(bool vertex, id<MTLBuffer> buf, NSUInteger off, uint32_t i) {
@@ -1275,6 +1313,8 @@ void pass_timing_arm(double lastFrameMs);
 //   WWHD_INDEX_RUNS_AB=1 ([index-ab]): index runs (gx2 draw_runs.h: consecutive indexed lists and strips with no state
 //     change drawn as one draw) on or off, with the runs, the draws in them, the runs whose indices were copied and
 //     those refused (drawn piece by piece).
+//   WWHD_ENCODE_TRIM_AB=1 ([enctrim-ab]): the encoding trims (q_raster: repeated raster records not queued; the
+//     encoding thread's progress published every 16 records) on or off, with records and skipped raster records.
 //   WWHD_LOOKASIDE_AB=1 ([lookaside-ab]): the render thread's lookasides (metal_draw.mm lookaside_on: shader lookups
 //     by each stage's own generation, the last pipeline and depth-stencil state, texture views dropped only for
 //     freed surfaces) on or off, with the shader lookups, lookaside hits and texture views made.
@@ -1301,7 +1341,7 @@ extern uint64_t g_tex_checks_all, g_tex_gpu_checks_all, g_tex_unarmed_all, g_tex
     g_tex_hash_ns_all, g_tex_uploads_all;
 extern uint64_t g_tex_write_checks_all, g_tex_partial_all, g_tex_pieces_all, g_tex_upload_bytes_all, g_tex_decode_ns_all;
 static void ab_frame() {
-    enum { AB_NONE, AB_BUFFERS, AB_ENCODE, AB_TEXTURES, AB_PARTIAL, AB_LOOKUP, AB_RT_TRIM, AB_INDEX_RUNS, AB_LOOKASIDE };
+    enum { AB_NONE, AB_BUFFERS, AB_ENCODE, AB_TEXTURES, AB_PARTIAL, AB_LOOKUP, AB_RT_TRIM, AB_INDEX_RUNS, AB_LOOKASIDE, AB_ENC_TRIM };
     static const int ab = [] {
         auto on = [](const char* name) { const char* e = getenv(name); return e && !strcmp(e, "1"); };
         return on("WWHD_ENCODE_AB")    ? AB_ENCODE
@@ -1312,6 +1352,7 @@ static void ab_frame() {
                : on("WWHD_RT_TRIM_AB") ? AB_RT_TRIM
                : on("WWHD_INDEX_RUNS_AB") ? AB_INDEX_RUNS
                : on("WWHD_LOOKASIDE_AB") ? AB_LOOKASIDE
+               : on("WWHD_ENCODE_TRIM_AB") ? AB_ENC_TRIM
                                        : AB_NONE;
     }();
     if (ab == AB_NONE || (ab == AB_ENCODE && !g_eq)) return;
@@ -1338,6 +1379,7 @@ static void ab_frame() {
         ShaderLookups shaders;
         uint64_t runs, runPieces, runCopied, runRefused;
         LookasideCounts look;
+        uint64_t records, rasterSkipped;
     };
     auto take = [] {
         Mark m;
@@ -1384,6 +1426,8 @@ static void ab_frame() {
         m.shaders = shader_lookups();
         gx2::index_runs_totals(m.runs, m.runPieces, m.runCopied, m.runRefused);
         m.look = lookaside_counts();
+        m.records = g_eq_records_all.load(std::memory_order_relaxed);
+        m.rasterSkipped = g_raster_skipped_all.load(std::memory_order_relaxed);
         return m;
     };
     static Mark start = take();
@@ -1460,6 +1504,23 @@ static void ab_frame() {
             over25, over45, longest, secs, ++window);
         g_rt_trim = !g_rt_trim;
         rt_trim_applied(g_rt_trim);
+        over25 = over45 = 0;
+        longest = 0;
+        start = now;
+        return;
+    }
+    if (ab == AB_ENC_TRIM) {
+        LOG("[enctrim-ab] %s: %.0f%% CPU, %.2f ms/frame, render thread %.2f ms/frame, encoding thread busy %.2f ms/frame, CPU "
+            "%.2f ms/frame, GPU busy %.2f ms/frame, %.0f draws/frame, %.0f records/frame (%.0f raster records skipped); render "
+            "thread waited for it %.1f times/frame, %.2f ms/frame; %.2f mJ/frame; %u frames over 25 ms, %u over 45 ms, longest "
+            "%.0f ms (%.1f s, window %d)",
+            enc_trim_on() ? "on" : "off", 100 * (now.cpu - start.cpu) / secs, 1000 * secs / frames, 1000 * (now.rt - start.rt) / frames,
+            ticks_ns(now.encTicks - start.encTicks) / 1e6 / frames, (now.encCpuNs - start.encCpuNs) / 1e6 / frames,
+            (now.gpuNs - start.gpuNs) / 1e6 / gpuFrames, (now.draws - start.draws) / frames, (now.records - start.records) / frames,
+            (now.rasterSkipped - start.rasterSkipped) / frames, (now.syncs - start.syncs) / frames,
+            (now.syncNs - start.syncNs) / 1e6 / frames, (now.energyNj - start.energyNj) / 1e6 / frames, over25, over45, longest,
+            secs, ++window);
+        enc_trim_set(!enc_trim_on());
         over25 = over45 = 0;
         longest = 0;
         start = now;
