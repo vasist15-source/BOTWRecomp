@@ -11,6 +11,7 @@ namespace hostui {
 
 void choose_game_source(bool folder, std::function<void(std::string)> chosen);
 void choose_mod_source(bool folder, std::function<void(std::string)> chosen);
+void choose_amiibo(std::function<void(std::string)> chosen);  // an amiibo dump file (.bin, .nfc)
 void post(std::function<void()> fn);  // run on the main thread (soon, in order)
 
 // persistent settings: display.plist (AppKit) or <config dir>/settings.ini (SDL host). Test runs

@@ -49,6 +49,7 @@ namespace gfxvk { bool buffer_cache_enabled(); }  // gfx/vulkan/buffer_cache.h
 #endif
 #include "../input.h"
 #include "../input_map.h"
+#include "../hle/amiibo.h"
 #include "../mods/mods.h"
 #include "../mods/cheats.h"
 #include "../mods/distance.h"
@@ -1589,6 +1590,50 @@ void tab_keyboard() {
     mouse_window(g_mouse_open);  // the list's Mouse column
 }
 
+// amiibo (hle/nn_nfp.cpp): a dump file placed on the GamePad's reader
+std::mutex g_amiibo_mu;
+std::string g_amiibo_error;  // the last file that wasn't an amiibo
+void place_amiibo(const std::string& path) {
+    std::string error;
+    const bool ok = amiibo::place(path, error);
+    {
+        std::lock_guard<std::mutex> lk(g_amiibo_mu);
+        g_amiibo_error = ok ? std::string() : path.substr(path.find_last_of("/\\") + 1) + ": " + error;
+    }
+    if (ok) hostui::post([path] { hostui::set("amiiboFile", path); });
+}
+std::string file_name(const std::string& path) { return path.substr(path.find_last_of("/\\") + 1); }
+void amiibo_section() {
+    heading("amiibo");
+    const amiibo::Status st = amiibo::status();
+    std::string last = st.file;
+    if (last.empty()) hostui::get("amiiboFile", last);
+    if (ImGui::Button("Scan amiibo file...")) hostui::choose_amiibo(place_amiibo);
+    help("Choose an amiibo dump (.bin) to place on the GamePad's reader");
+    if (!last.empty() && !st.placed) {
+        ImGui::SameLine();
+        if (ImGui::Button(("Scan " + file_name(last) + " again").c_str())) place_amiibo(last);
+    }
+    if (st.placed) {
+        ImGui::SameLine();
+        if (ImGui::Button("Take it off")) amiibo::lift();
+    }
+    if (st.placed) {
+        note("On the reader: %s (%s). %s", file_name(st.file).c_str(), st.figure.c_str(),
+             st.read ? "The game has read it." : st.searching ? "The game is reading it..."
+                                                              : "Use the amiibo rune and the game reads it.");
+    } else if (!st.file.empty()) {
+        note("Last figure: %s (%s)%s", file_name(st.file).c_str(), st.figure.c_str(), st.read ? ", read by the game." : ", not read.");
+    } else {
+        note("Use the amiibo rune in the game (switch it on under the game's Options > amiibo) and choose a figure's "
+             "dump file here; one chosen earlier waits on the reader until the rune looks for it. Each figure gives "
+             "items once a day; Settings > Cheats lifts that limit.");
+    }
+    if (!st.warning.empty()) warn("%s", st.warning.c_str());
+    std::lock_guard<std::mutex> lk(g_amiibo_mu);
+    if (!g_amiibo_error.empty()) warn("%s", g_amiibo_error.c_str());
+}
+
 void tab_controls() {
     bool v;
     input_map::Mapping m = input_map::current();
@@ -1745,6 +1790,7 @@ void tab_controls() {
     mouse_window(g_mouse_open);
     ImGui::SameLine(0, 24);
     if (ImGui::Button("Reset to defaults")) input_map::set_current(input_map::Mapping::defaults());
+    amiibo_section();
 }
 
 int saved_language() {

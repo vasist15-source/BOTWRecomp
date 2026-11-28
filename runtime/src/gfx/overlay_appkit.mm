@@ -55,6 +55,19 @@ void choose_mod_source(bool folder, std::function<void(std::string)> chosen) {
         }];
     });
 }
+void choose_amiibo(std::function<void(std::string)> chosen) {
+    post([chosen] {
+        NSOpenPanel* panel = [NSOpenPanel openPanel];
+        panel.title = @"Choose amiibo file";
+        panel.message = @"An amiibo dump: a .bin (or .nfc) file of 540 bytes";
+        panel.canChooseDirectories = NO;
+        panel.canChooseFiles = YES;
+        panel.allowsMultipleSelection = NO;
+        [panel beginWithCompletionHandler:^(NSModalResponse result) {
+            if (result == NSModalResponseOK) chosen(std::string(panel.URL.path.UTF8String));
+        }];
+    });
+}
 void choose_game_source(bool folder, std::function<void(std::string)> chosen) {
     post([folder, chosen] {
         NSOpenPanel* panel = [NSOpenPanel openPanel];

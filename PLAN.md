@@ -23,7 +23,7 @@ The CPU side is essentially solved by the existing translator. The work is in th
 - **coreinit (31):** semaphores, fast mutexes, `__tls_get_addr` (TLS!), allocator API, FS
   write ops (saves), overlay arena, MCP.
 - **h264 (13):** cutscene/movie decode, so use VideoToolbox.
-- **nn_nfp (19):** amiibo, stub as "no amiibo" first.
+- **nn_nfp (19):** amiibo: dump files from Settings > Controls (2026-11-27).
 - **nn_aoc (7):** DLC mounting, needed to load the `[DLC]` content.
 - **zlib125 (6):** link real zlib.
 - **vpad gyro (6), snd_core (5), nn_boss (8), sysapp, padscore:** small and mostly stubs.
@@ -1011,6 +1011,16 @@ better").
   from the DMG in a scratch home with an empty environment: installed in 390 s, the binary has all four `__PADS`
   sections at their file sizes. The Steam Input pad (5ead565) is still unplayed (no Steam Controller).
 
+
+### 2026-11-27: amiibo (Settings > Controls > amiibo; not play-tested yet)
+
+nn_nfp is no longer a stub. A dump file (.bin, 532-572 bytes) chosen in the overlay waits on the GamePad
+reader until the game searches (amiibo rune), signals the activate event, and is lifted 1 s after the game
+unmounts it (5 s if never mounted), signalling the deactivate event. Tag info, ROM/common/register info and
+the application area (Wolf Link's TPHD data) come from `hle/amiibo_tag.cpp`, which decrypts with Cemu's
+key derivation and master keys (MPL-2.0, attributed); own SHA-256/HMAC/AES-128, no OpenSSL. BotW imports no
+write/create/flush, so dumps are opened read-only. `amiibo_tag_test`: crypto vectors and round trip; a
+scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No real dump tried yet.
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.

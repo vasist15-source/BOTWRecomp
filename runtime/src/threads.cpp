@@ -1191,9 +1191,8 @@ HLE(coreinit, OSInitEvent) {
     if (ev->signaled) ev->cv.notify_all();
     st32(e, 0x65566E54);              // "eVnT"
 }
-HLE(coreinit, OSSignalEvent) {
-    if (g_trace_msg) LOG("[evt] signal %08X lr=%08X thread=%08X", arg(c, 0), c->lr, threads::current_thread());
-    HEvent* ev = g_events.get(arg(c, 0));
+static void event_signal(uint32_t addr) {
+    HEvent* ev = g_events.get(addr);
     {
         std::lock_guard<std::mutex> lk(ev->m);
         if (ev->auto_reset && !ev->waiters.empty()) {
@@ -1207,6 +1206,22 @@ HLE(coreinit, OSSignalEvent) {
     }
     ev->cv.notify_all();
 }
+HLE(coreinit, OSSignalEvent) {
+    if (g_trace_msg) LOG("[evt] signal %08X lr=%08X thread=%08X", arg(c, 0), c->lr, threads::current_thread());
+    event_signal(arg(c, 0));
+}
+// host code (nn_nfp: a figure placed on the reader from the settings overlay, any thread)
+void threads::host_init_event(uint32_t addr, bool signaled, bool auto_reset) {
+    HEvent* ev = g_events.get(addr);
+    {
+        std::lock_guard<std::mutex> lk(ev->m);
+        ev->signaled = signaled;
+        ev->auto_reset = auto_reset;
+    }
+    if (signaled) ev->cv.notify_all();
+    st32(addr, 0x65566E54);  // "eVnT"
+}
+void threads::host_signal_event(uint32_t addr) { event_signal(addr); }
 HLE(coreinit, OSResetEvent) {
     if (g_trace_msg) LOG("[evt] reset %08X lr=%08X", arg(c, 0), c->lr);
     HEvent* ev = g_events.get(arg(c, 0));

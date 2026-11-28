@@ -93,6 +93,9 @@ void block_end();     // take it back (waits for a turn)
 bool ensure_core();   // service threads entering guest code; true if the core was taken
 void release_core();
 void set_service_core(uint32_t core);
+// OSInitEvent / OSSignalEvent for host code (any thread)
+void host_init_event(uint32_t addr, bool signaled, bool auto_reset);
+void host_signal_event(uint32_t addr);
 void report_sched();  // log per-thread core usage
 void dump_threads(const char* why);  // every guest thread's state (freeze watchdog)
 }  // namespace threads
