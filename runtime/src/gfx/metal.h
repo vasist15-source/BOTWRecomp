@@ -1,6 +1,7 @@
 #include <atomic>
 // Metal renderer internals (Objective-C++).
 #pragma once
+#include <unordered_set>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -292,5 +293,12 @@ void set_frame_aspect(float a);
 void resample(id<MTLTexture> src, id<MTLTexture> dst, const FormatInfo& fmt, uint32_t slices, float uMax = 1, float vMax = 1,
               uint32_t dstW = 0, uint32_t dstH = 0);
 void forget_texture_views();  // metal_draw.mm: textures were replaced
+void forget_texture_views(const std::unordered_set<TexView*>& dying);  // the host views of these (lookaside), else all
+// metal_draw.mm render-thread lookasides (WWHD_LOOKASIDE, WWHD_LOOKASIDE_AB): per-stage shader generations,
+// last pipeline and depth-stencil state, texture views kept across frees of other surfaces
+struct LookasideCounts { uint64_t pipelineHits, depthHits, viewsMade, viewsDropped, viewClears; };
+LookasideCounts lookaside_counts();
+bool lookaside_on();
+void lookaside_set(bool on);
 
 }  // namespace gfx

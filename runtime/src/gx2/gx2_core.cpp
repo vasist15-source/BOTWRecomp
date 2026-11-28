@@ -58,8 +58,16 @@ uint32* regs() { return g_regs; }
 
 // Register writes that can change how shaders are translated bump g_shader_state_gen; the
 // renderer reuses its last shader lookup while it is unchanged. Uniforms, uniform/vertex buffer
-// addresses and rewrites of an identical value don't count.
-extern "C" { uint64_t g_shader_state_gen = 1; }
+// addresses and rewrites of an identical value don't count. g_shader_gen_stage: the same per stage
+// ([0] vertex, [1] pixel; register_class.h metal_key_stages), for the Metal renderer: a write that
+// only one stage's key reads leaves the other's last lookup standing. Every bump of a stage's
+// generation also bumps the shared one (Vulkan's).
+extern "C" { uint64_t g_shader_state_gen = 1; uint64_t g_shader_gen_stage[2] = {1, 1}; }
+static inline void bump_shader_gen(uint32 stages = 3) {
+    ++g_shader_state_gen;
+    if (stages & 1) ++g_shader_gen_stage[0];
+    if (stages & 2) ++g_shader_gen_stage[1];
+}
 
 // shader_irrelevant_reg (register_class.h); WWHD_VK_SHADER_ADDRESS_MEMO=1 (Vulkan) adds the texture
 // address words, which bind_stage resolves freshly
@@ -181,7 +189,7 @@ static void apply_small_regs(uint32 first, const uint32* v, uint32 n) {
     // Shadow can differ even when registers already match: draw mutates
     // primitive type directly, and context setup initializes only shadow.
     if (g_shadow && g_shadow != v) copy_words(&g_shadow[first], v, n);
-    if (actualBump) ++g_shader_state_gen;
+    if (actualBump) bump_shader_gen();
     if (changed && collectStats) {
         ++shaderKeyDirtyStats.changedBatches;
         shaderKeyDirtyStats.baselineWouldBumps += baselineBump;
@@ -233,7 +241,7 @@ static void apply_regs(uint32 first, const uint32* v, uint32 n) {
                 } else actualBump = true;
                 if(actualBump && !collectStats) break;
             }
-            if(actualBump) ++g_shader_state_gen;
+            if(actualBump) bump_shader_gen();
             if(collectStats) {
                 ++shaderKeyDirtyStats.changedBatches;
                 shaderKeyDirtyStats.baselineWouldBumps += baselineBump;
@@ -255,17 +263,18 @@ static void apply_regs(uint32 first, const uint32* v, uint32 n) {
             while (lo < n && g_regs[first + lo] == v[lo]) lo++;
             uint32 hi = n;  // one past the last changed word
             while (hi > lo && g_regs[first + hi - 1] == v[hi - 1]) hi--;
-            bool bumped = false;
+            // the stages whose key a changed word feeds (checked until both are)
+            uint32 stages = 0;
             for (uint32 i = lo; i < hi; i++) {
                 const uint32 nv = v[i];
                 if (g_regs[first + i] == nv) continue;
-                if (!bumped && key_changes(first + i, g_regs[first + i], nv)) {
-                    g_shader_state_gen++;
-                    note_gen_bump(first + i);
-                    bumped = true;
+                if (stages != 3 && key_changes(first + i, g_regs[first + i], nv)) {
+                    if (!stages) note_gen_bump(first + i);
+                    stages |= g_reg_classes.stages(first + i);
                 }
                 g_regs[first + i] = nv;
             }
+            if (stages) bump_shader_gen(stages);
         }
     }
     if (g_shadow && g_shadow != v) copy_words(&g_shadow[first], v, n);
@@ -562,7 +571,7 @@ static void set_context(uint32 ctx) {
     // Draw writes primitive type without updating the context shadow.
     g_register_blocks.touch(uint32(REGADDR::VGT_PRIMITIVE_TYPE), 1);
     ensure_reg_tables();
-    if (g_register_blocks.restore(g_regs, g_shadow, key_changes)) ++g_shader_state_gen;
+    if (g_register_blocks.restore(g_regs, g_shadow, key_changes)) bump_shader_gen();
     rprof::g_reg_dirty |= 2;  // draw classifier: a context load counts as a full state change
 }
 
@@ -1809,7 +1818,7 @@ void gx2_ss_load(ss::Reader& r) {
     uint32 active = r.u32();
     auto it = g_contexts.find(active);
     g_shadow = active && it != g_contexts.end() ? it->second.data() : nullptr;
-    g_shader_state_gen++;
+    bump_shader_gen();
     g_swap_interval = std::max<uint32>(r.u32(), 1);
     uint64_t guest_swaps = r.u64();
     {

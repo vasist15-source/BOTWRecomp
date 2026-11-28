@@ -108,11 +108,42 @@ inline bool metal_key_changes_ref(uint32_t reg, uint32_t old, uint32_t val, cons
     return o.allRegs || metal_key_reg(reg);
 }
 
+// Which stages' Metal shader keys a shader-relevant register feeds: bit 0 vertex, bit 1 pixel. The
+// renderer keeps a shader generation per stage (g_shader_gen_vs / _ps) so a write that only one
+// stage's key reads leaves the other stage's last lookup standing; Vulkan keeps the shared one. What
+// each key reads: linkage_key and variant_key in metal_draw.mm, gfx::gather_shader_linkage. Pixel
+// only: its program, its texture units, the colour outputs, the colour/depth buffers it can fetch or
+// decides its depth export by, alpha test, point sprites, its front-face import. Vertex only: its
+// program and fetch shader, its texture units, attribute semantics, export ids, stream out,
+// rasterization (VTE, clip, cull). The PS input table and the rest feed both. Wide keys and the
+// WWHD_SHADER_KEY_ALL_* switches: both.
+inline uint32_t metal_key_stages(uint32_t reg, const MetalKeyOptions& o) {
+    using Latte::REGADDR;
+    if (o.wideKeys || o.allTex || o.allRegs) return 3;
+    auto in = [&](uint32_t first, uint32_t count) { return reg >= first && reg < first + count; };
+    if (in(uint32_t(REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS), 7 * 160)) return 2;
+    if (in(uint32_t(REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS), 7 * 160)) return 1;
+    if (in(mmSQ_PGM_START_PS, 2) || reg == mmSPI_PS_IN_CONTROL_1 || reg == mmCB_SHADER_MASK || reg == mmCB_SHADER_CONTROL ||
+        reg == mmDB_SHADER_CONTROL || reg == mmSPI_INPUT_Z || reg == REGADDR::SX_ALPHA_TEST_CONTROL || reg == REGADDR::CB_COLOR_CONTROL ||
+        reg == REGADDR::CB_TARGET_MASK || in(mmCB_COLOR0_INFO, 8) || in(mmCB_COLOR0_BASE, 8) || reg == REGADDR::DB_DEPTH_CONTROL ||
+        reg == mmSPI_INTERP_CONTROL_0)
+        return 2;
+    if (in(mmSQ_PGM_START_VS, 2) || in(mmSQ_PGM_START_FS, 2) || reg == mmVGT_STRMOUT_EN || in(mmSQ_VTX_SEMANTIC_0, 32) ||
+        in(mmSPI_VS_OUT_ID_0, 10) || reg == mmSPI_VS_OUT_CONFIG || reg == mmPA_CL_VS_OUT_CNTL || reg == REGADDR::PA_CL_VTE_CNTL ||
+        reg == REGADDR::PA_CL_CLIP_CNTL || reg == REGADDR::PA_SU_SC_MODE_CNTL)
+        return 1;
+    for (uint32_t b = 0; b < 4; b++)
+        if (reg == mmVGT_STRMOUT_VTX_STRIDE_0 + b * 4) return 1;
+    return 3;
+}
+
 enum : uint8_t {
     kRcShaderIrrelevant = 0x01,  // shader_irrelevant_reg()
     kRcProfFast = 0x02,          // rprof::fast_class_reg()
     kRcTexAddress = 0x04,        // a texture unit's address word: counts as the colour buffers it is (fb_targets)
     kRcTexFbWord = 0x08,         // a texture unit word with framebuffer-fetch bits (kTexFbBits)
+    kRcKeyVS = 0x10,             // metal_key_stages bit 0: the vertex key reads it
+    kRcKeyPS = 0x20,             // metal_key_stages bit 1: the pixel key reads it
 };
 
 struct RegisterClasses {
@@ -127,6 +158,8 @@ struct RegisterClasses {
             cls[r] = (irrelevant ? kRcShaderIrrelevant : 0) | (profFast(r) ? kRcProfFast : 0);
             keyBits[r] = 0;
             if (irrelevant) continue;
+            const uint32_t stages = metal_key_stages(r, o);
+            cls[r] |= (stages & 1 ? kRcKeyVS : 0) | (stages & 2 ? kRcKeyPS : 0);
             if (o.allTex) {
                 keyBits[r] = ~0u;
                 continue;
@@ -153,6 +186,9 @@ struct RegisterClasses {
             if (o.allRegs || metal_key_reg(r)) keyBits[r] = ~0u;
         }
     }
+
+    // the stages (bit 0 vertex, bit 1 pixel) whose Metal key a shader-relevant register feeds
+    uint32_t stages(uint32_t reg) const { return (cls[reg] >> 4) & 3; }
 
     // metal_key_changes_ref by table (old != val; regs as there)
     bool metal_key_changes(uint32_t reg, uint32_t old, uint32_t val, const uint32_t* regs) const {

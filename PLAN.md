@@ -1021,6 +1021,17 @@ the application area (Wolf Link's TPHD data) come from `hle/amiibo_tag.cpp`, whi
 key derivation and master keys (MPL-2.0, attributed); own SHA-256/HMAC/AES-128, no OpenSSL. BotW imports no
 write/create/flush, so dumps are opened read-only. `amiibo_tag_test`: crypto vectors and round trip; a
 scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No real dump tried yet.
+### 2026-11-29: render-thread lookasides (Metal; on by default; play-tested: picture fine)
+- Shader generation per stage (`g_shader_gen_stage`, `register_class.h` metal_key_stages: which stage's key each
+  register feeds; PS input table, VGT_GS_MODE and the rest count for both; wide keys and WWHD_SHADER_KEY_ALL_* both).
+  The shared `g_shader_state_gen` stays for Vulkan. Last draw's pipeline (compared by everything pipeline_key reads,
+  ready pipelines only) and depth-stencil state kept. Frame-end surface frees drop only their own texture views
+  (`g_views` entries carry their TexView) instead of clearing all; the rescale path still clears all.
+- A/B (`WWHD_LOOKASIDE_AB=1`, 26 on / 26 off windows, moving around, 60 fps cap): render thread 1.69 -> 1.61 us/draw
+  (steady ~2,840 draws/frame: 4.51 -> 4.14 ms/frame), CPU % and mJ per draw ~1 % lower (noise). Pixel full lookups
+  that found the previous shader 300-770 -> ~30/frame; pipeline lookaside hits ~80 % of draws, depth state ~97 %;
+  texture views made 8-114 -> ~1/frame. `WWHD_LOOKASIDE=0` turns all three off; `WWHD_VERIFY_SHADER_GEN=1` not run.
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.

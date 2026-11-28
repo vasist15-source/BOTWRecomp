@@ -46,6 +46,7 @@ int main() {
                 if (bool(c & kRcShaderIrrelevant) != irrelevant) fail("shader relevance differs", r);
                 if (bool(c & kRcProfFast) != prof_fast(r)) fail("profiler class differs", r);
                 if (irrelevant) continue;
+                if (classes->stages(r) != metal_key_stages(r, o)) fail("key stages differ", r);
                 auto check = [&](uint32_t old, uint32_t val) {
                     if (old == val) return;
                     if (classes->metal_key_changes(r, old, val, regs.data()) != metal_key_changes_ref(r, old, val, regs.data(), o))
@@ -73,6 +74,15 @@ int main() {
         if (!metal_key_changes_ref(REGADDR::VGT_GS_MODE, 0, 1, R, narrow)) fail("VGT_GS_MODE does not count", REGADDR::VGT_GS_MODE);
         if (!metal_key_changes_ref(mmSPI_INTERP_CONTROL_0, 0, 2, R, narrow)) fail("point sprite does not count", mmSPI_INTERP_CONTROL_0);
         if (metal_key_changes_ref(REGADDR::PA_SC_GENERIC_SCISSOR_BR, 0, 1, R, narrow)) fail("scissor counts", REGADDR::PA_SC_GENERIC_SCISSOR_BR);
+        // per-stage shader generations: what only one stage's key reads, and the PS input table (both)
+        if (metal_key_stages(ps + 3 * 7 + 0, narrow) != 2) fail("pixel texture unit not pixel-only", ps + 21);
+        if (metal_key_stages(REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS + 7, narrow) != 1) fail("vertex texture unit not vertex-only", REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS + 7);
+        if (metal_key_stages(mmCB_COLOR0_BASE + 2, narrow) != 2) fail("colour buffer base not pixel-only", mmCB_COLOR0_BASE + 2);
+        if (metal_key_stages(mmSQ_VTX_SEMANTIC_0 + 4, narrow) != 1) fail("vertex semantic not vertex-only", mmSQ_VTX_SEMANTIC_0 + 4);
+        if (metal_key_stages(mmSPI_PS_INPUT_CNTL_0 + 4, narrow) != 3) fail("PS input table not both stages", mmSPI_PS_INPUT_CNTL_0 + 4);
+        if (metal_key_stages(mmSPI_PS_IN_CONTROL_0, narrow) != 3) fail("PS input count not both stages", mmSPI_PS_IN_CONTROL_0);
+        if (metal_key_stages(REGADDR::VGT_GS_MODE, narrow) != 3) fail("VGT_GS_MODE not both stages", REGADDR::VGT_GS_MODE);
+        if (metal_key_stages(ps, wide) != 3) fail("wide keys split by stage", ps);
         if (!shader_irrelevant_reg(mmSQ_ALU_CONSTANT0_0 + 5, false)) fail("ALU constant counted as shader-relevant", mmSQ_ALU_CONSTANT0_0 + 5);
         if (shader_irrelevant_reg(mmSQ_VTX_ATTRIBUTE_BLOCK_START + 2, false)) fail("vertex stride counted as shader-irrelevant", mmSQ_VTX_ATTRIBUTE_BLOCK_START + 2);
     }

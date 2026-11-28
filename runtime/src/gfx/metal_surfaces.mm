@@ -1639,10 +1639,11 @@ void texture_cache_frame_end() {
     }
     if (!g_graveyard.empty()) {
         end_encoder();
-        for (auto& t : g_graveyard)
-            for (TexView* v : t->views) delete v;
+        std::unordered_set<TexView*> dying;
+        for (auto& t : g_graveyard) dying.insert(t->views.begin(), t->views.end());
+        forget_texture_views(dying);  // (before the deletes: a new view could take a freed address)
+        for (TexView* v : dying) delete v;
         g_graveyard.clear();
-        forget_texture_views();
     }
     g_repeat_texture_init = false;
     // the texture A/Bs report each of their windows instead (metal_main.mm ab_frame)

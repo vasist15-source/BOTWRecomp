@@ -7,6 +7,7 @@
 #include "renderer.h"
 #include <chrono>
 extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp: bumped by shader-relevant register changes
+extern "C" uint64_t g_shader_gen_stage[2];  // gx2_core.cpp: the same per stage ([0] vertex, [1] pixel)
 // Draw calls: shader translation (via the vendored decompiler), pipelines,
 // resource binding and primitive submission. Binding conventions follow the
 // MSL the decompiler emits (as used by Cemu's Metal renderer).
@@ -44,6 +45,7 @@ extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp: bumped by shader-relev
 #include <unistd.h>
 #include <zlib.h>
 
+
 LatteDecompilerShader* FinishDecompiledShader(LatteDecompilerOutput_t& decompilerOutput);
 Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_RESOURCE_WORD1_N& texUnitWord1,
                                                       const Latte::LATTE_SQ_TEX_RESOURCE_WORD4_N& texUnitWord4);
@@ -53,6 +55,15 @@ LatteFetchShader* LatteShaderRecompiler_createFetchShader(LatteFetchShader::Cach
 using namespace Latte;
 
 namespace gfx {
+// Render-thread lookasides (WWHD_LOOKASIDE=0: off; WWHD_LOOKASIDE_AB=1 alternates, [lookaside-ab]): shader
+// lookups by each stage's own generation, the last draw's pipeline and depth-stencil state kept by their
+// inputs, and texture views dropped only for the surfaces freed (not all of them) at a frame's end.
+static bool g_lookaside = [] { const char* e = getenv("WWHD_LOOKASIDE"); return !e || strcmp(e, "0") != 0; }();
+bool lookaside_on() { return g_lookaside; }
+void lookaside_set(bool on) { g_lookaside = on; }
+static LookasideCounts g_lookaside_counts{};
+LookasideCounts lookaside_counts() { return g_lookaside_counts; }
+
 static float bitsf_(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
 // debug: WWHD_LOG_FRAME=n or n-m logs every draw of those frames
@@ -929,12 +940,15 @@ void rt_trim_applied(bool on) { rprof::g_inline_ops = on; }
 static Shader* get_shader(const uint32_t* regs, bool vertex, LatteFetchShader* fs, uint64_t fsKey) {
     // nothing shader-relevant changed since the previous draw: same shader. The draw sets the
     // primitive type without a register write (no generation bump); vertex keys read it (points, rects)
-    struct Last { uint64_t gen = 0, frame = ~0ull, fsKey = 0; uint32_t prim = 0; Shader* s = nullptr; };
+    // (lookaside_on: the stage's own generation; `split` keeps a generation from the other counter from matching)
+    struct Last { uint64_t gen = 0, frame = ~0ull, fsKey = 0; uint32_t prim = 0; bool split = false; Shader* s = nullptr; };
     static Last last[2];
     Last& L = last[vertex ? 0 : 1];
     const int stage = vertex ? 0 : 1;
     const uint32_t prim = vertex ? regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F : 0;
-    if (L.gen == g_shader_state_gen && L.frame == R.frame && (!vertex || (L.fsKey == fsKey && L.prim == prim))) {
+    const bool split = g_lookaside;
+    const uint64_t gen = split ? g_shader_gen_stage[stage] : g_shader_state_gen;
+    if (L.gen == gen && L.split == split && L.frame == R.frame && (!vertex || (L.fsKey == fsKey && L.prim == prim))) {
         g_shader_lookups.fast[stage]++;
         // debug: WWHD_VERIFY_SHADER_GEN=1 recomputes the lookup anyway and logs a register filter that missed a change
         static const bool verify = getenv("WWHD_VERIFY_SHADER_GEN") != nullptr;
@@ -950,7 +964,7 @@ static Shader* get_shader(const uint32_t* regs, bool vertex, LatteFetchShader* f
     Shader* s = get_shader_uncached(regs, vertex, fs, fsKey);
     g_shader_lookups.full[stage]++;
     g_shader_lookups.same[stage] += s && s == L.s;
-    L = Last{g_shader_state_gen, R.frame, fsKey, prim, s};
+    L = Last{gen, R.frame, fsKey, prim, split, s};
     return s;
 }
 
@@ -1779,6 +1793,26 @@ static uint64_t pipeline_key(const uint32_t* regs, Shader* vs, Shader* ps, uint6
 
 static id<MTLRenderPipelineState> get_pipeline(const uint32_t* regs, Shader* vs, Shader* ps, LatteFetchShader* fs,
                                                uint64_t fsKey, const TargetFormats& tf) {
+    // lookaside: the previous draw's pipeline when everything pipeline_key reads is the same (consecutive
+    // draws mostly share it); only a ready one, the rest (pending, failed, retries) takes the full path
+    struct Memo {
+        Shader *vs = nullptr, *ps = nullptr;
+        uint64_t fsKey = 0;
+        TargetFormats tf;
+        uint32_t blend[8] = {}, colorControl = 0, targetMask = 0;
+        bool noPosition = false;
+        Pipeline* pl = nullptr;
+    };
+    static Memo memo;
+    const uint32_t targetMaskIn = regs[REGADDR::CB_TARGET_MASK] & ~g_target_mask_clear;
+    const bool useMemo = g_lookaside && !g_building_ahead;
+    if (useMemo && memo.pl && memo.vs == vs && memo.ps == ps && memo.fsKey == fsKey && memo.noPosition == vs->noPosition &&
+        memo.targetMask == targetMaskIn && memo.colorControl == regs[REGADDR::CB_COLOR_CONTROL] &&
+        !memcmp(&memo.tf, &tf, sizeof tf) && !memcmp(memo.blend, regs + REGADDR::CB_BLEND0_CONTROL, sizeof memo.blend) &&
+        memo.pl->status.load(std::memory_order_acquire) == CS_READY) {
+        g_lookaside_counts.pipelineHits++;
+        return memo.pl->state;
+    }
     FormatInfo cfmt[8], dfmt;
     for (int i = 0; i < 8; i++)
         if (tf.color[i]) cfmt[i] = format_info(tf.color[i], false);
@@ -1791,6 +1825,11 @@ static id<MTLRenderPipelineState> get_pipeline(const uint32_t* regs, Shader* vs,
     if (it != g_pipelines.end()) {
         pl = it->second;
         if (!pl->bound && !g_building_ahead) { pl->bound = true; g_pipelines_bound++; }
+        if (useMemo) {  // (bound: a memo hit never needs to mark it)
+            memo.vs = vs, memo.ps = ps, memo.fsKey = fsKey, memo.tf = tf, memo.noPosition = vs->noPosition;
+            memcpy(memo.blend, regs + REGADDR::CB_BLEND0_CONTROL, sizeof memo.blend);
+            memo.colorControl = regs[REGADDR::CB_COLOR_CONTROL], memo.targetMask = targetMaskIn, memo.pl = pl;
+        }
         // a failed build is retried a few times on later frames (see kCompileAttempts)
         if (pl->status.load(std::memory_order_acquire) != CS_FAILED || !retry_due(pl, g_draw_must_run))
             return wait_compiled(pl->status) ? pl->state : nil;
@@ -1908,9 +1947,20 @@ static id<MTLDepthStencilState> get_depth_state(const uint32_t* regs, bool hasDe
     uint32_t raw = regs[REGADDR::DB_DEPTH_CONTROL];
     memcpy(&dc, &raw, 4);
     uint32_t key[3] = {raw, regs[REGADDR::DB_STENCILREFMASK] & 0xFFFF00, regs[REGADDR::DB_STENCILREFMASK_BF] & 0xFFFF00};
+    // lookaside: the previous draw's state when its key words are the same
+    static uint32_t lastKey[3];
+    static bool lastDepth = false;
+    static __unsafe_unretained id<MTLDepthStencilState> last = nil;  // (g_depth_states holds it)
+    if (g_lookaside && last && lastDepth == hasDepth && !memcmp(lastKey, key, sizeof key)) {
+        g_lookaside_counts.depthHits++;
+        return last;
+    }
     uint64_t h = hash_bytes(key, 12) ^ hasDepth;
     auto it = g_depth_states.find(h);
-    if (it != g_depth_states.end()) return it->second;
+    if (it != g_depth_states.end()) {
+        memcpy(lastKey, key, sizeof key), lastDepth = hasDepth, last = it->second;
+        return it->second;
+    }
     MTLDepthStencilDescriptor* d = [MTLDepthStencilDescriptor new];
     if (hasDepth && dc.get_Z_ENABLE()) {
         d.depthCompareFunction = compare_func((uint32_t)dc.get_Z_FUNC());
@@ -1945,6 +1995,7 @@ static id<MTLDepthStencilState> get_depth_state(const uint32_t* regs, bool hasDe
     }
     id<MTLDepthStencilState> s = [R.device newDepthStencilStateWithDescriptor:d];
     g_depth_states[h] = s;
+    memcpy(lastKey, key, sizeof key), lastDepth = hasDepth, last = s;
     return s;
 }
 
@@ -2054,8 +2105,23 @@ __attribute__((always_inline)) static inline void* null_texture_ptr(MTLTextureTy
 static id<MTLTexture> null_texture(MTLTextureType type) { return (__bridge id<MTLTexture>)null_texture_ptr(type); }
 
 // texture view with the shader's expected type and the resource's component swizzle
-static std::unordered_map<uint64_t, id<MTLTexture>> g_views;
-void forget_texture_views() { g_views.clear(); }
+// (and the cache view it was made for, so the views of freed surfaces can be dropped alone)
+struct HostView { id<MTLTexture> v; TexView* tv; };
+static std::unordered_map<uint64_t, HostView> g_views;
+void forget_texture_views() {
+    g_lookaside_counts.viewClears++;
+    g_lookaside_counts.viewsDropped += g_views.size();
+    g_views.clear();
+}
+// the host views of these cache views (about to be deleted); lookaside off: all of them, as before
+void forget_texture_views(const std::unordered_set<TexView*>& dying) {
+    if (!g_lookaside) return forget_texture_views();
+    for (auto it = g_views.begin(); it != g_views.end();)
+        if (dying.count(it->second.tv)) {
+            it = g_views.erase(it);
+            g_lookaside_counts.viewsDropped++;
+        } else ++it;
+}
 
 // a host view of a cache view: its mips and slices, the requested texture type and the component swizzle
 template <bool U = false>  // U: the surface's texture taken unretained (bind_stage's trimmed path)
@@ -2068,7 +2134,8 @@ __attribute__((always_inline)) static inline void* texture_view_ptr(TexView* tv,
     uint64_t key = (uint64_t)(uintptr_t)tv * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)(__bridge void*)base ^ ((uint64_t)type << 56) ^
                    ((uint64_t)(sel[0] | sel[1] << 4 | sel[2] << 8 | sel[3] << 12) << 40);
     auto it = g_views.find(key);
-    if (it != g_views.end()) return (__bridge void*)it->second;
+    if (it != g_views.end()) return (__bridge void*)it->second.v;
+    g_lookaside_counts.viewsMade++;
     static const MTLTextureSwizzle sw[8] = {MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha,
                                             MTLTextureSwizzleZero, MTLTextureSwizzleOne, MTLTextureSwizzleZero, MTLTextureSwizzleZero};
     MTLTextureSwizzleChannels ch = MTLTextureSwizzleChannelsMake(sw[sel[0]], sw[sel[1]], sw[sel[2]], sw[sel[3]]);
@@ -2086,8 +2153,8 @@ __attribute__((always_inline)) static inline void* texture_view_ptr(TexView* tv,
     if ((type == MTLTextureType2D || type == MTLTextureType1D) && slices > 1) slices = 1;
     if (type == MTLTextureType1D && base.textureType != MTLTextureType1D && base.textureType != MTLTextureType1DArray) type = MTLTextureType2D;
     if (type == MTLTextureType2D && (base.textureType == MTLTextureType1D || base.textureType == MTLTextureType1DArray)) type = MTLTextureType1D;
-    if (type == MTLTextureType3D && base.textureType != MTLTextureType3D) { g_views[key] = nil; return nullptr; }
-    if (base.textureType == MTLTextureType3D && type != MTLTextureType3D) { g_views[key] = nil; return nullptr; }
+    if (type == MTLTextureType3D && base.textureType != MTLTextureType3D) { g_views[key] = HostView{nil, tv}; return nullptr; }
+    if (base.textureType == MTLTextureType3D && type != MTLTextureType3D) { g_views[key] = HostView{nil, tv}; return nullptr; }
     id<MTLTexture> v;
     if (s->fmt.depth) {
         // depth formats can't be swizzled; samplers read .x
@@ -2104,7 +2171,7 @@ __attribute__((always_inline)) static inline void* texture_view_ptr(TexView* tv,
                 (unsigned long)s->tex.pixelFormat, (unsigned long)base.textureType, (unsigned long)type, (unsigned long)firstMip,
                 (unsigned long)numMip, (unsigned long)firstSlice, (unsigned long)slices);
     }
-    g_views[key] = v;
+    g_views[key] = HostView{v, tv};
     return (__bridge void*)v;
 }
 static id<MTLTexture> texture_view(TexView* tv, MTLTextureType type, uint32_t word4) {

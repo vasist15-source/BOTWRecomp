@@ -1275,6 +1275,9 @@ void pass_timing_arm(double lastFrameMs);
 //   WWHD_INDEX_RUNS_AB=1 ([index-ab]): index runs (gx2 draw_runs.h: consecutive indexed lists and strips with no state
 //     change drawn as one draw) on or off, with the runs, the draws in them, the runs whose indices were copied and
 //     those refused (drawn piece by piece).
+//   WWHD_LOOKASIDE_AB=1 ([lookaside-ab]): the render thread's lookasides (metal_draw.mm lookaside_on: shader lookups
+//     by each stage's own generation, the last pipeline and depth-stencil state, texture views dropped only for
+//     freed surfaces) on or off, with the shader lookups, lookaside hits and texture views made.
 // Each line: process CPU, frame time, render thread CPU time, the encoding thread's busy time (executing
 // records) and CPU time (its waits included), GPU busy and the span from a frame's first GPU start to its
 // last end, command buffers and draws, how often the encoding thread was woken and slept, and the render
@@ -1298,7 +1301,7 @@ extern uint64_t g_tex_checks_all, g_tex_gpu_checks_all, g_tex_unarmed_all, g_tex
     g_tex_hash_ns_all, g_tex_uploads_all;
 extern uint64_t g_tex_write_checks_all, g_tex_partial_all, g_tex_pieces_all, g_tex_upload_bytes_all, g_tex_decode_ns_all;
 static void ab_frame() {
-    enum { AB_NONE, AB_BUFFERS, AB_ENCODE, AB_TEXTURES, AB_PARTIAL, AB_LOOKUP, AB_RT_TRIM, AB_INDEX_RUNS };
+    enum { AB_NONE, AB_BUFFERS, AB_ENCODE, AB_TEXTURES, AB_PARTIAL, AB_LOOKUP, AB_RT_TRIM, AB_INDEX_RUNS, AB_LOOKASIDE };
     static const int ab = [] {
         auto on = [](const char* name) { const char* e = getenv(name); return e && !strcmp(e, "1"); };
         return on("WWHD_ENCODE_AB")    ? AB_ENCODE
@@ -1308,6 +1311,7 @@ static void ab_frame() {
                : on("WWHD_LOOKUP_AB")  ? AB_LOOKUP
                : on("WWHD_RT_TRIM_AB") ? AB_RT_TRIM
                : on("WWHD_INDEX_RUNS_AB") ? AB_INDEX_RUNS
+               : on("WWHD_LOOKASIDE_AB") ? AB_LOOKASIDE
                                        : AB_NONE;
     }();
     if (ab == AB_NONE || (ab == AB_ENCODE && !g_eq)) return;
@@ -1333,6 +1337,7 @@ static void ab_frame() {
         objtable::Counts lookups;
         ShaderLookups shaders;
         uint64_t runs, runPieces, runCopied, runRefused;
+        LookasideCounts look;
     };
     auto take = [] {
         Mark m;
@@ -1378,6 +1383,7 @@ static void ab_frame() {
         m.lookups = objtable::counts();
         m.shaders = shader_lookups();
         gx2::index_runs_totals(m.runs, m.runPieces, m.runCopied, m.runRefused);
+        m.look = lookaside_counts();
         return m;
     };
     static Mark start = take();
@@ -1454,6 +1460,26 @@ static void ab_frame() {
             over25, over45, longest, secs, ++window);
         g_rt_trim = !g_rt_trim;
         rt_trim_applied(g_rt_trim);
+        over25 = over45 = 0;
+        longest = 0;
+        start = now;
+        return;
+    }
+    if (ab == AB_LOOKASIDE) {
+        const ShaderLookups &a = start.shaders, &b = now.shaders;
+        const LookasideCounts &la = start.look, &lb = now.look;
+        auto per = [&](const uint64_t* x, const uint64_t* y, int k) { return (y[k] - x[k]) / frames; };
+        LOG("[lookaside-ab] %s: %.0f%% CPU, %.2f ms/frame, render thread %.2f ms/frame, GPU busy %.2f ms/frame, %.0f draws/frame; "
+            "shader lookups per frame: vertex %.0f fast, %.0f full (%.0f found the previous shader), pixel %.0f fast, %.0f full "
+            "(%.0f); per frame %.0f pipeline and %.0f depth-state lookaside hits, %.1f texture views made, %.1f dropped, %.2f full "
+            "clears; %.2f mJ/frame; %u frames over 25 ms, %u over 45 ms, longest %.0f ms (%.1f s, window %d)",
+            lookaside_on() ? "on" : "off", 100 * (now.cpu - start.cpu) / secs, 1000 * secs / frames, 1000 * (now.rt - start.rt) / frames,
+            (now.gpuNs - start.gpuNs) / 1e6 / gpuFrames, (now.draws - start.draws) / frames, per(a.fast, b.fast, 0),
+            per(a.full, b.full, 0), per(a.same, b.same, 0), per(a.fast, b.fast, 1), per(a.full, b.full, 1), per(a.same, b.same, 1),
+            (lb.pipelineHits - la.pipelineHits) / frames, (lb.depthHits - la.depthHits) / frames, (lb.viewsMade - la.viewsMade) / frames,
+            (lb.viewsDropped - la.viewsDropped) / frames, (lb.viewClears - la.viewClears) / frames,
+            (now.energyNj - start.energyNj) / 1e6 / frames, over25, over45, longest, secs, ++window);
+        lookaside_set(!lookaside_on());
         over25 = over45 = 0;
         longest = 0;
         start = now;
@@ -1672,6 +1698,13 @@ void swap() {
                 "fast, %.0f full (%.0f)", per(last.fast[0], n.fast[0]), per(last.full[0], n.full[0]), per(last.same[0], n.same[0]),
                 per(last.fast[1], n.fast[1]), per(last.full[1], n.full[1]), per(last.same[1], n.same[1]));
             last = n;
+            static LookasideCounts lastLook{};
+            const LookasideCounts l = lookaside_counts();
+            LOG("[gfx] last 300 frames: lookasides %s: %.0f pipeline and %.0f depth-state hits/frame, %.1f texture views made/frame, "
+                "%.1f dropped, %.2f full clears", lookaside_on() ? "on" : "off", per(lastLook.pipelineHits, l.pipelineHits),
+                per(lastLook.depthHits, l.depthHits), per(lastLook.viewsMade, l.viewsMade), per(lastLook.viewsDropped, l.viewsDropped),
+                per(lastLook.viewClears, l.viewClears));
+            lastLook = l;
         }
         enc_report();
         {
