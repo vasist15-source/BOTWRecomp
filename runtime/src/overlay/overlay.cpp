@@ -38,6 +38,7 @@
 #include "hostui.h"
 #include "controls_view.h"
 #include "text_entry.h"
+#include "game_style.h"
 #include "../game_languages.h"
 #include "../gfx/renderer.h"
 #ifdef __ANDROID__
@@ -228,8 +229,9 @@ ImFont* g_glass_bold = nullptr;
 ImFont* g_game_font = nullptr;     // Avenir Next Medium / Demi Bold (null: not on this system, SF Pro then)
 ImFont* g_game_bold = nullptr;
 
-// The menus' look (Settings > Display > Menu style): macOS Liquid Glass, or the game style (dark slate
-// panels with thin cream frames and a cyan highlight, as the game's own menus feel; no game files used).
+// The menus' look (Settings > Display > Menu style): macOS Liquid Glass, or the game style: the game's own
+// menu font, message-window ornaments, cursor and Sheikah eye, read at run time from the user's game files
+// (game_style.h), on dark panels with a warm white cursor.
 // The pause: Settings > Display > Pause the game while the menu is open (game_pause.h).
 enum Theme : int { kThemeGlass, kThemeGame };
 std::atomic<int> g_theme{kThemeGlass};
@@ -245,9 +247,10 @@ ImVec4 kLabel(1.0f, 1.0f, 1.0f, 0.92f);            // labelColor
 ImVec4 kSecondary(0.92f, 0.92f, 0.96f, 0.58f);     // secondaryLabelColor
 ImVec4 kOrange(1.0f, 0.62f, 0.04f, 1.0f);          // systemOrange
 ImVec4 kRed(1.0f, 0.37f, 0.34f, 1.0f);             // close button
-// game style only: the highlight's glow and the frames' cream
-const ImVec4 kGlow(0.42f, 0.86f, 1.00f, 1.0f);
-const ImVec4 kCream(0.95f, 0.91f, 0.76f, 1.0f);
+// game style only: the cursor's warm white, the lines' off-white, the Sheikah blue of the eye
+const ImVec4 kGlow(1.00f, 0.91f, 0.60f, 1.0f);
+const ImVec4 kCream(0.94f, 0.93f, 0.88f, 1.0f);
+const ImVec4 kSheikah(0.38f, 0.84f, 1.00f, 1.0f);
 const float kTitleSize = 24.0f, kSectionSize = 13.0f, kSmallSize = 13.0f, kBodySize = 16.0f;
 
 ImU32 col32(const ImVec4& c) { return ImGui::GetColorU32(c); }  // with the style's (disabled) alpha
@@ -359,11 +362,11 @@ void setup_style() {
 // the colours, style and fonts of the chosen theme (render thread, between frames)
 void apply_theme() {
     if (game_theme()) {
-        kAccent = ImVec4(0.12f, 0.52f, 0.66f, 1.0f);  // a deep Sheikah teal: fills under cream text
-        kAccentHover = ImVec4(0.17f, 0.60f, 0.75f, 1.0f);
-        kAccentDown = ImVec4(0.09f, 0.43f, 0.56f, 1.0f);
-        kLabel = ImVec4(0.97f, 0.95f, 0.88f, 0.96f);
-        kSecondary = ImVec4(0.86f, 0.82f, 0.70f, 0.66f);
+        kAccent = ImVec4(0.52f, 0.44f, 0.22f, 1.0f);  // the cursor's gold, dimmed: fills under white text
+        kAccentHover = ImVec4(0.60f, 0.51f, 0.26f, 1.0f);
+        kAccentDown = ImVec4(0.44f, 0.37f, 0.18f, 1.0f);
+        kLabel = ImVec4(0.96f, 0.95f, 0.91f, 0.97f);
+        kSecondary = ImVec4(0.80f, 0.79f, 0.74f, 0.66f);
         kOrange = ImVec4(0.98f, 0.70f, 0.25f, 1.0f);
         kRed = ImVec4(0.95f, 0.40f, 0.33f, 1.0f);
     } else {
@@ -395,34 +398,25 @@ void set_menu_pause(bool on) {
     hostui::post([on] { hostui::set("menuPause", on ? "1" : "0"); });
 }
 
-// game style: a panel's frame: a second line inside the border, corner brackets and a small diamond at the
-// top (drawn under the window's content)
-void game_frame(ImDrawList* dl, ImVec2 a, ImVec2 b, bool ornament = true) {
-    const float in = 4;
-    dl->AddRect(ImVec2(a.x + in, a.y + in), ImVec2(b.x - in, b.y - in), col32(with_alpha(kCream, 0.12f)), 3);
-    const float L = 14, t = 1.6f;
-    const ImU32 c = col32(with_alpha(kCream, 0.70f));
-    auto corner = [&](ImVec2 p, float dx, float dy) {
-        dl->AddLine(p, ImVec2(p.x + dx * L, p.y), c, t);
-        dl->AddLine(p, ImVec2(p.x, p.y + dy * L), c, t);
-    };
-    corner(ImVec2(a.x + 1, a.y + 1), 1, 1);
-    corner(ImVec2(b.x - 1, a.y + 1), -1, 1);
-    corner(ImVec2(a.x + 1, b.y - 1), 1, -1);
-    corner(ImVec2(b.x - 1, b.y - 1), -1, -1);
-    if (!ornament) return;
-    const float cx = (a.x + b.x) * 0.5f, r = 4.5f;
-    const ImVec2 d[4] = {ImVec2(cx, a.y - r + 1), ImVec2(cx + r, a.y + 1), ImVec2(cx, a.y + r + 1), ImVec2(cx - r, a.y + 1)};
-    dl->AddConvexPolyFilled(d, 4, col32(ImVec4(0.03f, 0.04f, 0.05f, 1)));
-    dl->AddPolyline(d, 4, col32(kGlow), 1.4f, ImDrawFlags_Closed);
+// game style: a window's panel (game_style::panel), drawn under its content; the window itself draws no
+// background (game_window_bg)
+void game_frame(ImDrawList* dl, ImVec2 a, ImVec2 b, float body_alpha = 0.97f) {
+    game_style::panel(dl, a, b, col32(kCream), body_alpha);
 }
-// game style: the highlight of the chosen item: a cyan frame with a soft glow around it
+// game style: the cursor on the chosen item (game_style::cursor)
 void game_select(ImDrawList* dl, ImVec2 a, ImVec2 b, bool strong = true) {
-    for (int i = 3; i >= 1; i--)
-        dl->AddRect(ImVec2(a.x - i, a.y - i), ImVec2(b.x + i, b.y + i), col32(with_alpha(kGlow, strong ? 0.07f * (4 - i) : 0.03f * (4 - i))), 4 + i, 1.5f);
-    dl->AddRectFilled(a, b, col32(with_alpha(kGlow, strong ? 0.16f : 0.08f)), 3);
-    dl->AddRect(a, b, col32(with_alpha(kGlow, strong ? 0.95f : 0.45f)), 3, 1.5f);
+    game_style::cursor(dl, a, b, col32(kGlow), strong);
 }
+// game style: before Begin of a window that draws game_frame: no background or border of its own
+struct GameWindowBg {
+    bool on;
+    explicit GameWindowBg(bool game) : on(game) {
+        if (!on) return;
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    }
+    ~GameWindowBg() { if (on) ImGui::PopStyleVar(); }
+};
 
 // the window backgrounds: none on glass; dense dark ones where the renderer has no glass (Vulkan)
 void apply_backgrounds() {
@@ -495,10 +489,16 @@ void setup_fonts() {
     if (!g_bold) g_bold = g_font;
     g_glass_font = g_font;
     g_glass_bold = g_bold;
+    // the game style's lettering: the game's own menu font (one weight, titles larger), the system font
+    // merged in for what it lacks; Avenir Next where the game's font can't be read
+    const char* merge_ttf = nullptr;
+    for (const char* path : candidates)
+        if (!merge_ttf && exists(path)) merge_ttf = path;
+    if ((g_game_font = game_style::add_font(io.Fonts, kBodySize, merge_ttf))) g_game_bold = g_game_font;
 #if defined(__APPLE__)
-    // the game style's lettering: Avenir Next Medium and Demi Bold (faces 5 and 2 of the collection)
+    // Avenir Next Medium and Demi Bold (faces 5 and 2 of the collection)
     static const char* const avenir = "/System/Library/Fonts/Avenir Next.ttc";
-    if (exists(avenir)) {
+    if (!g_game_font && exists(avenir)) {
         auto face = [&](int index) -> ImFont* {
             ImFontConfig cfg;
             cfg.FontNo = index;
@@ -1973,6 +1973,7 @@ void perf_window(bool menu_open) {
     for (float f : U.frame_ms) { worst = std::max(worst, f); sum += f; }
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_Always);
     if (!glass_on()) ImGui::SetNextWindowBgAlpha(game_theme() ? 0.84f : 0.70f);
+    GameWindowBg game_bg(game_theme());
     ImGuiWindowFlags fl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                           ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
@@ -1981,7 +1982,7 @@ void perf_window(bool menu_open) {
     if (ImGui::Begin("##perf", nullptr, fl)) {
         if (game_theme()) {
             const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-            game_frame(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), false);
+            game_frame(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y), 0.92f);
         }
         // the frame rate large, frame time beside it
         const float y0 = ImGui::GetCursorPosY();
@@ -2339,9 +2340,7 @@ void draw_icon(ImDrawList* dl, int tab, ImVec2 o, float sz) {
     const ImU32 white = col32(game ? kCream : ImVec4(1, 1, 1, 1)), ink = col32(tile);
     const float k = sz / 22.0f;  // glyphs drawn on a 22 pt grid
     auto P = [&](float x, float y) { return ImVec2(o.x + x * k, o.y + y * k); };
-    if (game) {  // a dark tile with a thin frame, cream glyph
-        dl->AddRectFilled(o, P(22, 22), ink, 3 * k);
-        dl->AddRect(o, P(22, 22), col32(with_alpha(kCream, 0.35f)), 3 * k);
+    if (game) {  // no tile: the glyph alone, off-white (cut-outs in the panel's dark)
     } else {
         dl->AddRectFilled(o, P(22, 22), col32(ImVec4(tile.x * 1.12f, tile.y * 1.12f, tile.z * 1.12f, 1)), 6 * k);
         dl->AddRectFilled(P(0, 11), P(22, 22), col32(tile), 6 * k, ImDrawFlags_RoundCornersBottom);  // a faint top-lit gradient
@@ -2422,7 +2421,7 @@ bool sidebar_item(int i, bool selected) {
     const bool focused = ImGui::IsItemFocused();
     if (game_theme()) {
         if (selected || focused) game_select(dl, p, ImVec2(p.x + w, p.y + h), selected);
-        else if (hovered) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), col32(with_alpha(kGlow, 0.08f)), 3);
+        else if (hovered) game_style::cursor(dl, p, ImVec2(p.x + w, p.y + h), col32(with_alpha(kCream, 0.6f)), false);
     } else if (selected) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), col32(kAccent), 9);
     else if (hovered) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), col32(ImVec4(1, 1, 1, 0.08f)), 9);
     draw_icon(dl, i, ImVec2(p.x + 7, p.y + 5), 22);
@@ -2477,6 +2476,7 @@ void settings_window() {
         U.just_opened = false;
     }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    GameWindowBg game_bg(game_theme());
     const bool shown = ImGui::Begin("Settings###settings", nullptr, fl);
     ImGui::PopStyleVar();
     if (shown) {
@@ -2501,12 +2501,22 @@ void settings_window() {
         const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
         const float inset = 10, sidebar = std::min(236.0f, ws.x * 0.28f);
         if (game_theme()) game_frame(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y));
-        // the sidebar: a floating pane of lighter glass inside the window
+        // the sidebar: a floating pane of lighter glass inside the window (game style: a darker column
+        // behind a fading upright rule)
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(ImVec2(wp.x + inset, wp.y + inset), ImVec2(wp.x + sidebar, wp.y + ws.y - inset),
-                          col32(ImVec4(1, 1, 1, glass_on() ? 0.07f : game_theme() ? 0.025f : 0.05f)), ImGui::GetStyle().WindowRounding - inset);
-        dl->AddRect(ImVec2(wp.x + inset, wp.y + inset), ImVec2(wp.x + sidebar, wp.y + ws.y - inset),
-                    col32(ImVec4(1, 1, 1, 0.08f)), ImGui::GetStyle().WindowRounding - inset);
+        if (game_theme()) {
+            const float x = wp.x + sidebar + 2, y0 = wp.y + 30, y1 = wp.y + ws.y - 30;
+            dl->AddRectFilledMultiColor(ImVec2(wp.x + 8, wp.y + 8), ImVec2(x, wp.y + ws.y - 8), col32(ImVec4(0, 0, 0, 0.0f)),
+                                        col32(ImVec4(0, 0, 0, 0.28f)), col32(ImVec4(0, 0, 0, 0.28f)), col32(ImVec4(0, 0, 0, 0.0f)));
+            const ImU32 line = col32(with_alpha(kCream, 0.30f)), clear = col32(with_alpha(kCream, 0.0f));
+            dl->AddRectFilledMultiColor(ImVec2(x, y0), ImVec2(x + 1, (y0 + y1) * 0.5f), clear, clear, line, line);
+            dl->AddRectFilledMultiColor(ImVec2(x, (y0 + y1) * 0.5f), ImVec2(x + 1, y1), line, line, clear, clear);
+        } else {
+            dl->AddRectFilled(ImVec2(wp.x + inset, wp.y + inset), ImVec2(wp.x + sidebar, wp.y + ws.y - inset),
+                              col32(ImVec4(1, 1, 1, glass_on() ? 0.07f : 0.05f)), ImGui::GetStyle().WindowRounding - inset);
+            dl->AddRect(ImVec2(wp.x + inset, wp.y + inset), ImVec2(wp.x + sidebar, wp.y + ws.y - inset),
+                        col32(ImVec4(1, 1, 1, 0.08f)), ImGui::GetStyle().WindowRounding - inset);
+        }
         ImGui::SetCursorPos(ImVec2(inset, inset));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 14));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 3));
@@ -2516,14 +2526,30 @@ void settings_window() {
                           ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
         ImGui::SetCursorPos(ImVec2(16, 16));
         if (window_buttons()) open = false;
-        ImGui::Dummy(ImVec2(0, 12));
-        ImGui::PushFont(g_bold, kSectionSize);
-        ImGui::PushStyleColor(ImGuiCol_Text, kSecondary);
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6);
-        ImGui::TextUnformatted("Breath of the Wild");
-        ImGui::PopStyleColor();
-        ImGui::PopFont();
-        ImGui::Dummy(ImVec2(0, 2));
+        if (game_theme()) {  // the Sheikah eye over the game's name, centred, a rule under them
+            const float cw = ImGui::GetContentRegionAvail().x, x0 = ImGui::GetCursorScreenPos().x;
+            const float y = ImGui::GetCursorScreenPos().y;
+            game_style::emblem(ImGui::GetWindowDrawList(), ImVec2(x0 + cw * 0.5f, y + 28), 44, col32(kSheikah));
+            ImGui::Dummy(ImVec2(0, 56));
+            ImGui::PushFont(g_bold, kSectionSize + 2);
+            ImGui::PushStyleColor(ImGuiCol_Text, kSecondary);
+            const char* name = "Breath of the Wild";
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (cw - ImGui::CalcTextSize(name).x) * 0.5f);
+            ImGui::TextUnformatted(name);
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            game_style::rule(ImGui::GetWindowDrawList(), x0 + 4, x0 + cw - 4, ImGui::GetCursorScreenPos().y + 6, col32(with_alpha(kCream, 0.45f)));
+            ImGui::Dummy(ImVec2(0, 16));
+        } else {
+            ImGui::Dummy(ImVec2(0, 12));
+            ImGui::PushFont(g_bold, kSectionSize);
+            ImGui::PushStyleColor(ImGuiCol_Text, kSecondary);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6);
+            ImGui::TextUnformatted("Breath of the Wild");
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0, 2));
+        }
         for (int i = 0; i < kTabs; i++) {
             // the row that is shown takes the focus when the page gives it back; `want` may be L / R's page
             U.pane.before_row((want >= 0 ? want : U.tab) == i);
@@ -2559,7 +2585,12 @@ void settings_window() {
         ImGui::PushFont(g_bold, kTitleSize);
         ImGui::TextUnformatted(kTabNames[U.tab]);
         ImGui::PopFont();
-        const float py = ImGui::GetCursorPosY() + 6;
+        if (game_theme()) {  // a rule under the page's title, fading out to the right
+            const float y = ImGui::GetCursorScreenPos().y + 2, x0 = wp.x + px, x1 = wp.x + ws.x - 24;
+            const ImU32 line = col32(with_alpha(kCream, 0.40f)), clear = col32(with_alpha(kCream, 0.0f));
+            ImGui::GetWindowDrawList()->AddRectFilledMultiColor(ImVec2(x0, y), ImVec2(x1, y + 1), line, clear, clear, line);
+        }
+        const float py = ImGui::GetCursorPosY() + (game_theme() ? 10 : 6);
         ImGui::SetCursorPos(ImVec2(px, py));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
         ImGui::BeginChild("page", ImVec2(ws.x - px - 14, ws.y - py - 16));
@@ -2606,14 +2637,9 @@ bool home_row(const char* label, bool danger = false) {
     if (game_theme()) {  // a line of the list: the chosen one framed in cyan with a pointer before it
         const char* end = ImGui::FindRenderedTextEnd(label);
         if (hot) game_select(dl, p, ImVec2(p.x + w, p.y + h), !down);
-        ImGui::PushFont(g_bold, kBodySize + 2);
+        ImGui::PushFont(g_bold, kBodySize + 3);
         const ImVec2 ts = ImGui::CalcTextSize(label, end);
-        const float tx = p.x + 34, ty = p.y + (h - ts.y) * 0.5f;
-        if (hot) {
-            const float cy = p.y + h * 0.5f;
-            const ImVec2 tri[3] = {ImVec2(p.x + 14, cy - 5), ImVec2(p.x + 21, cy), ImVec2(p.x + 14, cy + 5)};
-            dl->AddTriangleFilled(tri[0], tri[1], tri[2], col32(kGlow));
-        }
+        const float tx = p.x + (w - ts.x) * 0.5f, ty = p.y + (h - ts.y) * 0.5f;  // centred, as the game's lists
         dl->AddText(ImVec2(tx, ty), col32(danger ? with_alpha(kRed, hot ? 1.0f : 0.85f) : hot ? ImVec4(1, 1, 1, 1) : kLabel), label, end);
         ImGui::PopFont();
         return clicked;
@@ -2646,11 +2672,21 @@ void home_window() {
                                 ImGuiWindowFlags_AlwaysAutoResize;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22, 22));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 9));
+    GameWindowBg game_bg(game_theme());
     // one window per screen, so each one starts with its default button focused
     if (ImGui::Begin(quit ? "##home_quit" : "##home_menu", nullptr, fl)) {
         const bool game = game_theme();
         const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-        if (game) game_frame(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ws.x, wp.y + ws.y));
+        if (game) {  // the panel, its side ornaments, the Sheikah eye over the title
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            game_frame(dl, wp, ImVec2(wp.x + ws.x, wp.y + ws.y));
+            game_style::side(dl, ImVec2(wp.x + 7, wp.y + ws.y * 0.5f), 74, col32(with_alpha(kCream, 0.85f)), false);
+            game_style::side(dl, ImVec2(wp.x + ws.x - 7, wp.y + ws.y * 0.5f), 74, col32(with_alpha(kCream, 0.85f)), true);
+            if (!quit) {
+                game_style::emblem(dl, ImVec2(wp.x + ws.x * 0.5f, ImGui::GetCursorScreenPos().y + 30), 56, col32(kSheikah));
+                ImGui::Dummy(ImVec2(0, 66));
+            }
+        }
         const char* title = quit ? "Quit Breath of the Wild?" : "Breath of the Wild";
         ImGui::PushFont(g_bold, kTitleSize);
         if (game) ImGui::SetCursorPosX((ws.x - ImGui::CalcTextSize(title).x) * 0.5f);  // centred, as the game's titles
@@ -2662,13 +2698,9 @@ void home_window() {
         if (game) ImGui::SetCursorPosX(std::max(22.0f, (ws.x - ImGui::CalcTextSize(sub).x) * 0.5f));
         ImGui::TextWrapped("%s", sub);
         ImGui::PopStyleColor();
-        if (game) {  // a rule with a diamond at its middle under the title
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            const float y = ImGui::GetCursorScreenPos().y + 6, x0 = wp.x + 30, x1 = wp.x + ws.x - 30, cx = wp.x + ws.x * 0.5f;
-            dl->AddLine(ImVec2(x0, y), ImVec2(cx - 8, y), col32(with_alpha(kCream, 0.35f)), 1);
-            dl->AddLine(ImVec2(cx + 8, y), ImVec2(x1, y), col32(with_alpha(kCream, 0.35f)), 1);
-            const ImVec2 d[4] = {ImVec2(cx, y - 4), ImVec2(cx + 4, y), ImVec2(cx, y + 4), ImVec2(cx - 4, y)};
-            dl->AddConvexPolyFilled(d, 4, col32(kGlow));
+        if (game) {  // the message window's rule, a diamond at its middle, under the title
+            const float y = ImGui::GetCursorScreenPos().y + 6;
+            game_style::rule(ImGui::GetWindowDrawList(), wp.x + 30, wp.x + ws.x - 30, y, col32(with_alpha(kCream, 0.55f)));
             ImGui::Dummy(ImVec2(0, 12));
         }
         ImGui::Dummy(ImVec2(0, 4));

@@ -1039,6 +1039,17 @@ scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No re
   raster records skipped/frame), encoding thread busy 0.959 -> 0.933 us/draw, render thread 1.658 -> 1.635 us/draw,
   CPU % per draw the same, mJ ~1 % lower (noise), render-thread waits unchanged. `WWHD_ENCODE_TRIM=0` turns them off.
 
+### 2026-12-05: Game style menus redone with the game's own pieces (play-tested: looks good)
+- Settings > Display > Menu style > Game style now reads its look from the user's game files at run time
+  (nothing stored in the port): the menu font Normal_00 (content/Font/Font_*.sbfarc) as a Dear ImGui font source
+  with the system font merged for missing characters, and BFLIM pictures from Layout/Common.sblarc in
+  Pack/Bootup.pack: message-window corners and side brackets, the cursor's corners and glow, the Sheikah eye,
+  the diamond rule, a fade band and the shrine-wall swirl pattern on near-opaque slate panels.
+- `overlay/game_ui_art.cpp` decodes BFLIM / BFFNT (GX2 tiling via LatteAddrLib, BC1-5; font sheets are stored
+  bottom-up); `overlay/game_style.cpp` holds the font loader and drawing helpers, each with a plain fallback.
+  One-time load under 50 ms each. `game_ui_art_test` (synthetic BFLIM) and `game_style_preview <game> <bmp>`
+  (the style without the game; the picture holds game lettering, keep it out of the repo).
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.
