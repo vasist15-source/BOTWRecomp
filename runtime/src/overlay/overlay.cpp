@@ -2290,6 +2290,12 @@ void tab_mods() {
             if (m.active) line += ": in use, " + std::to_string(m.used) + " of its " + std::to_string(m.files) + " files read by the game";
             note("%s", line.c_str());
             if (!m.warning.empty()) warn("%s", m.warning.c_str());
+            if (code) {
+                const auto failed = mods::patches::turned_off_after_failed_start();
+                if (std::find(failed.begin(), failed.end(), m.id) != failed.end())
+                    warn("Turned off at this start: the last start with it on hung or crashed before the game got going. "
+                         "Switch it on to try again.");
+            }
             for (const auto& n : m.notes) note("%s", n.c_str());
             if (code) code_mod_part(m, pv);
             mod_options(m);
@@ -3010,7 +3016,19 @@ ImDrawData* frame(float pw, float ph, void (*renderer_init)()) {
     }
     // save state notices (saved, refused during a cutscene, loaded into another Quest Log) show over the
     // game for a few seconds while the menu is closed (the window title is not visible everywhere)
-    const std::string toast = open ? std::string() : ss::last_message();
+    std::string toast = open ? std::string() : ss::last_message();
+    // code mods kept off because the last start with them on never got going (code_patches.h): named over
+    // the game for its first 900 frames
+    if (toast.empty() && !open && render::frame_count() < 900) {
+        static const std::vector<std::string> failed = mods::patches::turned_off_after_failed_start();
+        if (!failed.empty()) {
+            std::string names;
+            for (const auto& id : failed) names += (names.empty() ? "" : ", ") + id;
+            toast = (failed.size() == 1 ? "Code mod " + names + " is off" : "Code mods " + names + " are off") +
+                    ": the last start with " + (failed.size() == 1 ? "it" : "them") +
+                    " on didn't finish. Settings > Mods turns " + (failed.size() == 1 ? "it" : "them") + " back on.";
+        }
+    }
     U.linearized = false;
     g_panels.clear();
     if (!open && !perf && !text && toast.empty() && !guesthud::active()) {

@@ -1,5 +1,6 @@
 #include "../exception_report.h"
 #include "code_mods.h"
+#include "code_patches.h"
 #include "guest_build.h"
 #include "packages.h"
 #include "../overlay/hostui.h"
@@ -37,6 +38,7 @@ void environment(const char* name,const std::string& value){
 }
 bool replace(const std::string& executable,std::string& error){
     if(launch_args.empty()){error="Restart command is unavailable";return false;}
+    mods::patches::leaving();  // a normal restart (code_patches.h)
     auto args=launch_args;args[0]=executable;
 #ifdef _WIN32
     std::wstring command;

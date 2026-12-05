@@ -1,4 +1,5 @@
 // Renderer selection, start-up with fallback, and restart (see renderer.h).
+#include "../mods/code_patches.h"
 #include "renderer.h"
 #include "../screenshot.h"
 #include "../audio_out.h"
@@ -221,6 +222,7 @@ void run_main_loop() { g_backend->run_main_loop(); }
 
 void shutdown() {
     play_time::note();  // Quit and Restart: the hosts leave with _Exit / execv, which run no atexit handlers
+    mods::patches::leaving();  // a normal quit: this start's code mods did not stop it (code_patches.h)
     if (g_shut.exchange(true) || !g_backend || !g_backend->shutdown) return;
     audio::finish_dump();  // hosts exit with _Exit, which bypasses atexit handlers
     screenshot::finish();  // the screenshots taken are written first (the render thread keeps going)

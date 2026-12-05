@@ -54,6 +54,14 @@ void set_on(const std::string& id, bool on);  // at once (on: Current only)
 void set_preset(const std::string& id, const std::string& category, const std::string& preset);
 void rescan();  // the Mods folder again (new or changed packs)
 
+// A start that never got going with code mods on: startup() leaves code_mods_starting.txt next to the Mods
+// folder naming the code mods it switched on, and removes it once the game has drawn 600 frames (past its
+// title screen) or the game quits or restarts normally (leaving()). Found at the next start, the last one
+// hung or crashed while starting: those code mods stay off (saved off, as the switch in Settings > Mods)
+// and are named here and in a notice over the game.
+std::vector<std::string> turned_off_after_failed_start();
+void leaving();  // any thread: a normal quit or restart (no atexit handler runs then)
+
 bool rebuild_needed();  // a code mod in the Mods folder is Missing or Changed
 struct RebuildState {
     bool possible = false;  // this game can rebuild itself (how: the reason if not)

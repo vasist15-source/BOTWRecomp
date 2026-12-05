@@ -1050,6 +1050,16 @@ scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No re
   One-time load under 50 ms each. `game_ui_art_test` (synthetic BFLIM) and `game_style_preview <game> <bmp>`
   (the style without the game; the picture holds game lettering, keep it out of the repo).
 
+### 2026-12-05: FXAA with an edge walk; code mods kept off after a start that never got going
+- FXAA (key 8, Graphics menu), Metal `display.mm` and Vulkan `present.cpp`: low-contrast areas left alone, the
+  edge's two ends found by a walk along it, pixels moved across it by at most half a texel plus a capped blend
+  for one-pixel details (idea from nxemu 563ba3f, written anew). Offline A/B on a test picture: the old
+  console FXAA doubled small text, the new one keeps it as with FXAA off. Play-tested: looks good.
+- Code mods: `code_mods_starting.txt` (next to the Mods folder) names this start's code mods until 600 frames
+  are drawn or the game quits / restarts normally (`mods::patches::leaving` from `render::shutdown` and the
+  rebuild restart). Found at the next start: those mods stay off (saved off), named in a notice over the game
+  and on their Mods card (idea from BOTWRecompAndroid #656). `code_patches_test` covers both starts.
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.

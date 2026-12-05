@@ -34,21 +34,42 @@ layout(set=0,binding=0) uniform sampler2D image;
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 result;
 layout(push_constant) uniform Params { int aa; int conv; float sharp; float foot; float alpha; } params;
+// FXAA with an edge walk, the same as Metal's (display.mm fxaa)
 float luma(vec3 c) { return dot(c,vec3(0.299,0.587,0.114)); }
-vec3 fxaa(vec2 at) {
+float lumAt(vec2 at) { return luma(texture(image,at).rgb); }
+vec3 fxaa(vec2 uv) {
  vec2 rcp=1.0/vec2(textureSize(image,0));
- vec3 nw=texture(image,at+vec2(-1,-1)*rcp).rgb, ne=texture(image,at+vec2(1,-1)*rcp).rgb;
- vec3 sw=texture(image,at+vec2(-1,1)*rcp).rgb, se=texture(image,at+vec2(1,1)*rcp).rgb;
- vec3 m=texture(image,at).rgb;
- float lnw=luma(nw),lne=luma(ne),lsw=luma(sw),lse=luma(se),lm=luma(m);
- float lmin=min(lm,min(min(lnw,lne),min(lsw,lse))),lmax=max(lm,max(max(lnw,lne),max(lsw,lse)));
- if(lmax-lmin<max(0.0312,lmax*0.125))return m;
- vec2 dir=vec2(-((lnw+lne)-(lsw+lse)),(lnw+lsw)-(lne+lse));
- float reduce=max((lnw+lne+lsw+lse)*(0.25/8.0),1.0/128.0);
- dir=clamp(dir/(min(abs(dir.x),abs(dir.y))+reduce),vec2(-8.0),vec2(8.0))*rcp;
- vec3 a=0.5*(texture(image,at+dir*(1.0/3.0-0.5)).rgb+texture(image,at+dir*(2.0/3.0-0.5)).rgb);
- vec3 b=a*0.5+0.25*(texture(image,at-dir*0.5).rgb+texture(image,at+dir*0.5).rgb);
- float lb=luma(b);return (lb<lmin||lb>lmax)?a:b;
+ vec3 m=texture(image,uv).rgb;
+ float lm=luma(m);
+ float ln=lumAt(uv+vec2(0,-1)*rcp),ls=lumAt(uv+vec2(0,1)*rcp),lw=lumAt(uv+vec2(-1,0)*rcp),le=lumAt(uv+vec2(1,0)*rcp);
+ float lo=min(lm,min(min(ln,ls),min(lw,le))),hi=max(lm,max(max(ln,ls),max(lw,le))),range=hi-lo;
+ if(range<max(0.0625,hi*0.166))return m;
+ float lnw=lumAt(uv+vec2(-1,-1)*rcp),lne=lumAt(uv+vec2(1,-1)*rcp),lsw=lumAt(uv+vec2(-1,1)*rcp),lse=lumAt(uv+vec2(1,1)*rcp);
+ float acrossRows=abs(lnw+lsw-2.0*lw)+2.0*abs(ln+ls-2.0*lm)+abs(lne+lse-2.0*le);
+ float acrossCols=abs(lnw+lne-2.0*ln)+2.0*abs(lw+le-2.0*lm)+abs(lsw+lse-2.0*ls);
+ bool horizontal=acrossRows>=acrossCols;
+ float l1=horizontal?ln:lw,l2=horizontal?ls:le,g1=abs(l1-lm),g2=abs(l2-lm);
+ bool first=g1>=g2;
+ float stepv=(horizontal?rcp.y:rcp.x)*(first?-1.0:1.0);
+ float edge=0.5*(lm+(first?l1:l2)),stopv=0.25*max(g1,g2);
+ vec2 along=horizontal?vec2(rcp.x,0):vec2(0,rcp.y);
+ vec2 start=uv+(horizontal?vec2(0,stepv*0.5):vec2(stepv*0.5,0));
+ float steps[8]=float[8](1.0,1.0,1.0,1.5,2.0,2.0,4.0,8.0);
+ vec2 p1=start-along,p2=start+along;
+ float d1=lumAt(p1)-edge,d2=lumAt(p2)-edge;
+ bool end1=abs(d1)>=stopv,end2=abs(d2)>=stopv;
+ for(int i=1;i<8&&!(end1&&end2);i++) {
+  if(!end1){p1-=along*steps[i];d1=lumAt(p1)-edge;end1=abs(d1)>=stopv;}
+  if(!end2){p2+=along*steps[i];d2=lumAt(p2)-edge;end2=abs(d2)>=stopv;}
+ }
+ float dist1=horizontal?(uv.x-p1.x)/rcp.x:(uv.y-p1.y)/rcp.y;
+ float dist2=horizontal?(p2.x-uv.x)/rcp.x:(p2.y-uv.y)/rcp.y;
+ bool nearer1=dist1<dist2,centreBelow=(lm-edge)<0.0;
+ float offset=(((nearer1?d1:d2)<0.0)!=centreBelow)?0.5-min(dist1,dist2)/(dist1+dist2):0.0;
+ float avg=(2.0*(ln+ls+lw+le)+(lnw+lne+lsw+lse))/12.0;
+ float sub=smoothstep(0.0,1.0,clamp(abs(avg-lm)/range,0.0,1.0));
+ float shift=min(0.5,max(offset,sub*sub*0.5));
+ return texture(image,uv+(horizontal?vec2(0,shift*stepv):vec2(shift*stepv,0))).rgb;
 }
 vec3 toLinear(vec3 c) {
  return mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045)));

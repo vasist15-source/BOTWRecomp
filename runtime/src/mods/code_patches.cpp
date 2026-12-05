@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -19,6 +20,8 @@
 #include "botw_patches.h"
 #include "code_patch_rules.h"
 #include "mod_json.h"
+#include "mod_loader.h"
+#include "../gfx/renderer.h"
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -77,6 +80,8 @@ struct State {
     std::vector<Mod> mods;                // the game code's packs
     std::map<std::string, Build> folder;  // the Mods folder's code mods: id -> how the game code holds them
     RebuildState rebuild;
+    fs::path starting;                    // code_mods_starting.txt: this start's code mods, until it got going
+    std::vector<std::string> failed;      // switched off: the last start with them on never got going
     bool planned = false, plan_ok = false;  // make_plan's result, once
     Plan plan;
     std::string plan_why;
@@ -84,6 +89,13 @@ struct State {
 std::mutex g_mutex;
 State g;
 Rebuild g_rebuild;  // after g: destroyed first
+std::atomic<bool> g_starting{false};  // code_mods_starting.txt is ours to remove
+
+void clear_starting() {
+    if (!g_starting.exchange(false)) return;
+    std::error_code ec;
+    fs::remove(g.starting, ec);  // g.starting is set before g_starting and never changes after
+}
 
 std::string unhex(const std::string& s) {
     std::string out;
@@ -322,17 +334,51 @@ void startup(int argc, char** argv, const fs::path& dir, const std::function<boo
     g.off = (env && std::string(env) == "0") || (!std::getenv("BOTW_MODS_DIR") && std::getenv("WWHD_NO_HOST_INPUT"));
     const auto saved = load_settings();
     scan_locked();
+    // the last start with code mods on never got going (code_mods_starting.txt is still there): it hung or
+    // crashed while starting, so its code mods stay off this time
+    g.starting = dir.parent_path() / "code_mods_starting.txt";
+    std::vector<std::string> suspects;
+    if (!g.off) {
+        std::ifstream in(g.starting);
+        for (std::string line; std::getline(in, line);)
+            if (!line.empty()) suspects.push_back(line);
+        std::error_code ec;
+        fs::remove(g.starting, ec);
+    }
     std::string on, off;
     for (Mod& m : g.mods) {
         if (!m.problem.empty()) continue;
         for (const Item& c : m.memory) write_bytes(c.addr, c.bytes);
         if (auto it = saved.find(m.id); it != saved.end()) m.chosen = it->second;
         refresh_locked(m);
-        if (!g.off && folder_state_locked(m.id) == Build::Current && enabled(m.id)) {
+        const bool wanted = !g.off && folder_state_locked(m.id) == Build::Current && enabled(m.id);
+        if (wanted && std::find(suspects.begin(), suspects.end(), m.id) != suspects.end()) {
+            g.failed.push_back(m.id);
+            loader::set_enabled(m.id, false);  // saved off: the switch in Settings > Mods turns it back on
+            LOG("[code mods] %s stays off: the last start with it on never got going (it hung or crashed while starting)",
+                m.id.c_str());
+            off += (off.empty() ? "" : ", ") + m.id;
+            continue;
+        }
+        if (wanted) {
             switch_on_locked(m);
             on += (on.empty() ? "" : ", ") + m.id;
         } else {
             off += (off.empty() ? "" : ", ") + m.id;
+        }
+    }
+    // this start's code mods, until the game has got going: 600 frames drawn (past the title screen), or a
+    // normal quit or restart. A thread looks every two seconds, then ends.
+    if (!on.empty()) {
+        std::ofstream out(g.starting, std::ios::trunc);
+        for (const Mod& m : g.mods)
+            if (m.on) out << m.id << "\n";
+        if (out) {
+            g_starting = true;
+            std::thread([] {
+                while (g_starting.load() && render::frame_count() < 600) std::this_thread::sleep_for(std::chrono::seconds(2));
+                clear_starting();
+            }).detach();
         }
     }
     size_t pending = 0;
@@ -342,6 +388,12 @@ void startup(int argc, char** argv, const fs::path& dir, const std::function<boo
             g.mods.size(), (size_t)g_botw_patch_func_count, on.empty() ? "none" : on.c_str(), off.empty() ? "none" : off.c_str(),
             g.off ? " (mods are off this run)" : "", pending);
 }
+
+std::vector<std::string> turned_off_after_failed_start() {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    return g.failed;
+}
+void leaving() { clear_starting(); }
 
 std::vector<View> list() {
     std::lock_guard<std::mutex> lk(g_mutex);

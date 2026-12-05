@@ -543,24 +543,56 @@ vertex VOut present_vs(uint vid [[vertex_id]], constant float4& rect [[buffer(0)
     o.pos = float4(ndc.x * 2.0 - 1.0, 1.0 - ndc.y * 2.0, 0.0, 1.0);
     return o;
 }
-// optional edge smoothing (FXAA, the classic console variant), evaluated on the source picture's
-// texel grid while scaling it to the window
+// optional edge smoothing (FXAA with an edge walk), evaluated on the source picture's texel grid while
+// scaling it to the window. Low-contrast areas are left alone (thin HUD and menu text stays crisp); on an
+// edge, the walk along it finds its two ends, and the pixel is moved across the edge by at most half a
+// texel, more the nearer it is to an end, plus a capped blend for single-pixel details.
 static float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+static float lum_at(texture2d<float> t, sampler s, float2 uv) { return luma(t.sample(s, uv).rgb); }
 static float3 fxaa(texture2d<float> t, sampler s, float2 uv) {
-    float2 rcp = 1.0 / float2(t.get_width(), t.get_height());
-    float3 nw = t.sample(s, uv + float2(-1, -1) * rcp).rgb, ne = t.sample(s, uv + float2(1, -1) * rcp).rgb;
-    float3 sw = t.sample(s, uv + float2(-1, 1) * rcp).rgb, se = t.sample(s, uv + float2(1, 1) * rcp).rgb;
-    float3 m = t.sample(s, uv).rgb;
-    float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se), lm = luma(m);
-    float lmin = min(lm, min(min(lnw, lne), min(lsw, lse))), lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));
-    if (lmax - lmin < max(0.0312, lmax * 0.125)) return m;  // no edge here
-    float2 dir = float2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));
-    float reduce = max((lnw + lne + lsw + lse) * (0.25 / 8.0), 1.0 / 128.0);
-    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -8.0, 8.0) * rcp;
-    float3 a = 0.5 * (t.sample(s, uv + dir * (1.0 / 3.0 - 0.5)).rgb + t.sample(s, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
-    float3 b = a * 0.5 + 0.25 * (t.sample(s, uv - dir * 0.5).rgb + t.sample(s, uv + dir * 0.5).rgb);
-    float lb = luma(b);
-    return (lb < lmin || lb > lmax) ? a : b;
+    const float2 rcp = 1.0 / float2(t.get_width(), t.get_height());
+    const float3 m = t.sample(s, uv).rgb;
+    const float lm = luma(m);
+    const float ln = lum_at(t, s, uv + float2(0, -1) * rcp), ls = lum_at(t, s, uv + float2(0, 1) * rcp);
+    const float lw = lum_at(t, s, uv + float2(-1, 0) * rcp), le = lum_at(t, s, uv + float2(1, 0) * rcp);
+    const float lo = min(lm, min(min(ln, ls), min(lw, le))), hi = max(lm, max(max(ln, ls), max(lw, le)));
+    const float range = hi - lo;
+    if (range < max(0.0625, hi * 0.166)) return m;  // no edge worth smoothing
+    const float lnw = lum_at(t, s, uv + float2(-1, -1) * rcp), lne = lum_at(t, s, uv + float2(1, -1) * rcp);
+    const float lsw = lum_at(t, s, uv + float2(-1, 1) * rcp), lse = lum_at(t, s, uv + float2(1, 1) * rcp);
+    // which way the edge runs: compare the second differences across rows and across columns
+    const float across_rows = abs(lnw + lsw - 2.0 * lw) + 2.0 * abs(ln + ls - 2.0 * lm) + abs(lne + lse - 2.0 * le);
+    const float across_cols = abs(lnw + lne - 2.0 * ln) + 2.0 * abs(lw + le - 2.0 * lm) + abs(lsw + lse - 2.0 * ls);
+    const bool horizontal = across_rows >= across_cols;
+    // the side of the pixel the edge lies on: the steeper neighbour
+    const float l1 = horizontal ? ln : lw, l2 = horizontal ? ls : le;
+    const float g1 = abs(l1 - lm), g2 = abs(l2 - lm);
+    const bool first = g1 >= g2;
+    const float step = (horizontal ? rcp.y : rcp.x) * (first ? -1.0 : 1.0);
+    const float edge = 0.5 * (lm + (first ? l1 : l2)), stop = 0.25 * max(g1, g2);
+    // walk both ways along the edge, on the line between the pixel and that neighbour
+    const float2 along = horizontal ? float2(rcp.x, 0) : float2(0, rcp.y);
+    const float2 start = uv + (horizontal ? float2(0, step * 0.5) : float2(step * 0.5, 0));
+    const float steps[8] = {1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 4.0, 8.0};
+    float2 p1 = start - along, p2 = start + along;
+    float d1 = lum_at(t, s, p1) - edge, d2 = lum_at(t, s, p2) - edge;
+    bool end1 = abs(d1) >= stop, end2 = abs(d2) >= stop;
+    for (int i = 1; i < 8 && !(end1 && end2); i++) {
+        if (!end1) { p1 -= along * steps[i]; d1 = lum_at(t, s, p1) - edge; end1 = abs(d1) >= stop; }
+        if (!end2) { p2 += along * steps[i]; d2 = lum_at(t, s, p2) - edge; end2 = abs(d2) >= stop; }
+    }
+    const float dist1 = horizontal ? (uv.x - p1.x) / rcp.x : (uv.y - p1.y) / rcp.y;
+    const float dist2 = horizontal ? (p2.x - uv.x) / rcp.x : (p2.y - uv.y) / rcp.y;
+    const bool nearer1 = dist1 < dist2;
+    // move only when the nearer end bends away from this pixel's side of the edge
+    const bool centre_below = (lm - edge) < 0.0;
+    const float offset = ((nearer1 ? d1 : d2) < 0.0) != centre_below ? 0.5 - min(dist1, dist2) / (dist1 + dist2) : 0.0;
+    // a capped blend for details a pixel wide
+    const float avg = (2.0 * (ln + ls + lw + le) + (lnw + lne + lsw + lse)) / 12.0;
+    const float sub = smoothstep(0.0, 1.0, saturate(abs(avg - lm) / range));
+    const float shift = min(0.5, max(offset, sub * sub * 0.5));
+    const float2 at = uv + (horizontal ? float2(0, shift * step) : float2(shift * step, 0));
+    return t.sample(s, at).rgb;
 }
 struct Params {
     int aa;          // FXAA
