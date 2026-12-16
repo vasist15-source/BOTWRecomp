@@ -1083,6 +1083,15 @@ stream-out fix (useTFViaSSBO) is built but not play-tested yet.
 Next: play-test stream-out (look for "stream-out draws so far" in the log and shader-failed staying
 at 0), save thumbnails are black (GPU-to-guest readback), performance (~25 fps at 1x), audio (above).
 
+### 2026-12-16: AX sound filters and packed waiting shader sources (from upstream WWHD)
+- Sound (`hle/ax.cpp`, `hle/ax_resample.h`, upstream 9add5573, #995): voices the game sets to a 4-tap SRC type
+  use the DSP's 4-tap polyphase filter (64 phases, three strengths) instead of a straight line, and the 32 -> 48 kHz
+  step is a 72-tap polyphase low-pass instead of Cemu's linear upsampler. `ax_resample_test`: flat to 12 kHz,
+  images >= 88 dB down. `WWHD_AX_LINEAR=1` restores the old sound for A/B.
+- Metal (`gfx/metal_draw.mm`, upstream 43433c90, #503): shaders replayed from the cache wait LZ4-packed until they
+  compile (we already freed the MSL after a compile, 62db779). Memory saving not measured.
+- Played 2026-12-16 with both: no problems reported, performance "extremely good" (not measured, cause unknown).
+
 ### Audio, later lead (2026-10-12)
 Comparing with Cemu showed the AX frame callback (03C23E1C) is fine: it runs every frame and the init flags
 (1047F1DC, 1047F1DF) are set. Inside it, f_03C23BF8 loops over 96 voice slots and calls f_03C23B50
