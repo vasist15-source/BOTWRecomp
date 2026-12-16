@@ -32,6 +32,7 @@ extern "C" uint64_t g_shader_gen_stage[2];  // gx2_core.cpp: the same per stage 
 #include "metal.h"
 #include "runtime.h"
 #include "util/helpers/StringBuf.h"
+#include <compression.h>
 
 #include <condition_variable>
 #include <unordered_set>
@@ -519,6 +520,8 @@ struct Shader {
     int attempts = 0;                         // Metal compiles started (render thread)
     uint64_t retryFrame = 0;                  // a failed compile is retried from this frame on (0: not scheduled)
     bool noPosition = false;                  // vertex shader built with rasterization off (decompiler rule): no position output
+    std::vector<uint8_t> packed;              // a deferred compile's MSL, LZ4 (pack_source); empty: none
+    uint32_t packedLen = 0;                   // its length unpacked
 };
 
 // A Metal compile or pipeline build can fail for reasons that have nothing to do with the source:
@@ -634,6 +637,41 @@ static void release_source(Shader* sh) {
     StringBuf* src = sh->dec->strBuf_shaderSource;
     sh->dec->strBuf_shaderSource = nullptr;
     delete src;
+}
+
+// A shader replayed from the shader cache at startup waits (CS_DEFERRED) until the background warm-up or its first
+// draw compiles it. Meanwhile its MSL (5-25 KB) is the only copy of its translation; thousands of them waiting
+// as text, freed one by one as they compile, leave holes all over the heap that macOS does not hand back. So a
+// waiting text is LZ4-packed (several times smaller) and unpacked for its compile. From upstream WWHD #503
+// (43433c90). WWHD_KEEP_MSL=1 keeps the text as is.
+static void pack_source(Shader* s) {
+    static const bool keep = getenv("WWHD_KEEP_MSL") != nullptr;
+    if (keep || !s->dec || !s->dec->strBuf_shaderSource) return;
+    const char* src = s->dec->strBuf_shaderSource->c_str();
+    const size_t n = strlen(src);
+    thread_local std::vector<uint8_t> scratch;
+    scratch.resize(n + 64);
+    const size_t m = compression_encode_buffer(scratch.data(), scratch.size(), (const uint8_t*)src, n, nullptr, COMPRESSION_LZ4);
+    if (!m || m >= n) return;  // kept as text
+    s->packed.assign(scratch.begin(), scratch.begin() + m);
+    s->packedLen = uint32_t(n);
+    delete s->dec->strBuf_shaderSource;
+    s->dec->strBuf_shaderSource = nullptr;
+}
+// the MSL to compile: the text, else the packed text unpacked into a text again (a failed compile's retry and the
+// debug paths read dec->strBuf_shaderSource); false if neither is there
+static bool unpack_source(Shader* s) {
+    if (!s->dec) return false;
+    if (s->dec->strBuf_shaderSource) return true;
+    if (s->packed.empty()) return false;
+    std::string t(s->packedLen, '\0');
+    const bool ok = compression_decode_buffer((uint8_t*)t.data(), t.size(), s->packed.data(), s->packed.size(), nullptr, COMPRESSION_LZ4) == t.size();
+    std::vector<uint8_t>().swap(s->packed);
+    if (!ok) return false;
+    auto* buf = new StringBuf(t.size() + 1);
+    buf->add(std::string_view(t));
+    s->dec->strBuf_shaderSource = buf;
+    return true;
 }
 
 static void compile_msl(Shader* sh, const char* rawSrc, uint64_t key) {
@@ -977,6 +1015,11 @@ static void compile_deferred(Shader* s) {
     if (s->state.load(std::memory_order_relaxed) != CS_DEFERRED) return;
     int expected = CS_DEFERRED;  // the background warm-up (warm_deferred_in_background) may take it first
     if (!s->state.compare_exchange_strong(expected, CS_PENDING)) return;
+    if (!unpack_source(s)) {
+        LOG("[gfx] shader %016llx: its packed MSL can't be unpacked", (unsigned long long)s->key);
+        s->state = CS_FAILED;
+        return;
+    }
     compile_msl(s, s->dec->strBuf_shaderSource->c_str(), s->key);
 }
 
@@ -1532,6 +1575,7 @@ static void translate_shader(Shader* s, const uint32_t* regs, bool vertex, Latte
     if (g_defer_compiles) {
         s->state = CS_DEFERRED;  // cache replay: compile on first use or gradually in the background
         g_deferred_shaders.push_back(s);
+        pack_source(s);
     } else {
         compile_msl(s, s->dec->strBuf_shaderSource->c_str(), s->key);
     }
