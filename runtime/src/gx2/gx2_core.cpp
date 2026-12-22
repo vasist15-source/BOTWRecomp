@@ -38,6 +38,7 @@
 #include "savestate.h"
 #include "guest_addr.h"
 #include "../aspect.h"
+#include "../same_bytes.h"
 #include "gfx/renderer.h"
 #include "platform/perf_hint.h"
 #include "render_prof.h"
@@ -209,7 +210,7 @@ static void apply_regs(uint32 first, const uint32* v, uint32 n) {
     // (Not with WWHD_VK_STATS, which counts these batches too.)
     if (first >= mmSQ_ALU_CONSTANT0_0 && first + n <= mmSQ_ALU_CONSTANT0_0 + 0x1000 && !g_collect_stats) {
         uint32* d = &g_regs[first];
-        if (memcmp(d, v, n * 4) != 0) {
+        if (!same_short(d, v, n * 4)) {
             if (g_classify) rprof::g_reg_dirty |= 1;
             copy_words(d, v, n);
         }
@@ -223,7 +224,7 @@ static void apply_regs(uint32 first, const uint32* v, uint32 n) {
         return;
     }
 #endif
-    if (memcmp(&g_regs[first], v, n * 4) != 0) {
+    if (!same_short(&g_regs[first], v, n * 4)) {
         if (g_classify)  // draw classifier (render_prof.h)
             for (uint32 i = 0; i < n; i++)
                 if (g_regs[first + i] != v[i]) classify_reg(g_reg_class[first + i], first + i);

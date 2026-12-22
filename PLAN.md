@@ -1060,6 +1060,25 @@ scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No re
   rebuild restart). Found at the next start: those mods stay off (saved off), named in a notice over the game
   and on their Mods card (idea from BOTWRecompAndroid #656). `code_patches_test` covers both starts.
 
+### 2026-12-16: AX sound filters and packed waiting shader sources (from upstream WWHD)
+- Sound (`hle/ax.cpp`, `hle/ax_resample.h`, upstream 9add5573, #995): voices the game sets to a 4-tap SRC type
+  use the DSP's 4-tap polyphase filter (64 phases, three strengths) instead of a straight line, and the 32 -> 48 kHz
+  step is a 72-tap polyphase low-pass instead of Cemu's linear upsampler. `ax_resample_test`: flat to 12 kHz,
+  images >= 88 dB down. `WWHD_AX_LINEAR=1` restores the old sound for A/B.
+- Metal (`gfx/metal_draw.mm`, upstream 43433c90, #503): shaders replayed from the cache wait LZ4-packed until they
+  compile (we already freed the MSL after a compile, 62db779). Memory saving not measured.
+- Played 2026-12-16 with both: no problems reported, performance "extremely good" (not measured, cause unknown).
+
+### 2026-12-22: draw trims (render thread -0.18 ms/frame)
+- Shader programs are hashed again only after a write to their pages (`program_hash`, write_watch.h; ~470 -> 3 a frame)
+  and the render thread's short compares are inline (`same_bytes.h`). `WWHD_DRAW_TRIM=0` off, `WWHD_DRAW_TRIM_AB=1`
+  alternates ([drawtrim-ab]). A/B in a town at 60 fps, 25 windows, ~4,700 draws/frame: render thread 6.65 -> 6.47 ms,
+  CPU % and GPU busy the same, no program change missed. Play-tested, picture fine.
+- `WWHD_ALIAS_CENSUS=1`: copies into render targets that share a guest address: 9.1/frame, 8.0 MiB, of which only
+  0.1 MiB come before a draw that could cover the target. Nothing to skip there.
+- `tools/bench/metal_submit_bench.mm`: submit cost follows passes, draws and textures; the number of command buffers and
+  a residency set hardly matter.
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.
@@ -1082,15 +1101,6 @@ stream-out (GX2 regs + OP_STREAMOUT_UPDATE + Metal sb binding, useTFViaSSBO). Th
 stream-out fix (useTFViaSSBO) is built but not play-tested yet.
 Next: play-test stream-out (look for "stream-out draws so far" in the log and shader-failed staying
 at 0), save thumbnails are black (GPU-to-guest readback), performance (~25 fps at 1x), audio (above).
-
-### 2026-12-16: AX sound filters and packed waiting shader sources (from upstream WWHD)
-- Sound (`hle/ax.cpp`, `hle/ax_resample.h`, upstream 9add5573, #995): voices the game sets to a 4-tap SRC type
-  use the DSP's 4-tap polyphase filter (64 phases, three strengths) instead of a straight line, and the 32 -> 48 kHz
-  step is a 72-tap polyphase low-pass instead of Cemu's linear upsampler. `ax_resample_test`: flat to 12 kHz,
-  images >= 88 dB down. `WWHD_AX_LINEAR=1` restores the old sound for A/B.
-- Metal (`gfx/metal_draw.mm`, upstream 43433c90, #503): shaders replayed from the cache wait LZ4-packed until they
-  compile (we already freed the MSL after a compile, 62db779). Memory saving not measured.
-- Played 2026-12-16 with both: no problems reported, performance "extremely good" (not measured, cause unknown).
 
 ### Audio, later lead (2026-10-12)
 Comparing with Cemu showed the AX frame callback (03C23E1C) is fine: it runs every frame and the init flags

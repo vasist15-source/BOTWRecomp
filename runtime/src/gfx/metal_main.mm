@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include "same_bytes.h"
 #include "perf_metrics.h"
 #include "gfx/capture_schedule.h"
 #include "savestate.h"
@@ -885,7 +886,7 @@ void enc_trim_set(bool on) { g_enc_trim.store(on, std::memory_order_relaxed); }
 std::atomic<uint64_t> g_raster_skipped_all{0};
 void q_raster(const RasterState& r) {
     if (g_enc_trim.load(std::memory_order_relaxed)) {
-        if (g_q_raster_valid && !memcmp(&g_q_raster, &r, sizeof r)) {
+        if (g_q_raster_valid && same_short(&g_q_raster, &r, sizeof r)) {
             g_raster_skipped_all.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -1318,6 +1319,8 @@ void pass_timing_arm(double lastFrameMs);
 //   WWHD_LOOKASIDE_AB=1 ([lookaside-ab]): the render thread's lookasides (metal_draw.mm lookaside_on: shader lookups
 //     by each stage's own generation, the last pipeline and depth-stencil state, texture views dropped only for
 //     freed surfaces) on or off, with the shader lookups, lookaside hits and texture views made.
+//   WWHD_DRAW_TRIM_AB=1 ([drawtrim-ab]): programs hashed only after a write to their pages (program_hash) and short
+//     compares inline (same_bytes.h: register writes, raster records, small uniform blocks) or the old paths.
 // Each line: process CPU, frame time, render thread CPU time, the encoding thread's busy time (executing
 // records) and CPU time (its waits included), GPU busy and the span from a frame's first GPU start to its
 // last end, command buffers and draws, how often the encoding thread was woken and slept, and the render
@@ -1341,7 +1344,7 @@ extern uint64_t g_tex_checks_all, g_tex_gpu_checks_all, g_tex_unarmed_all, g_tex
     g_tex_hash_ns_all, g_tex_uploads_all;
 extern uint64_t g_tex_write_checks_all, g_tex_partial_all, g_tex_pieces_all, g_tex_upload_bytes_all, g_tex_decode_ns_all;
 static void ab_frame() {
-    enum { AB_NONE, AB_BUFFERS, AB_ENCODE, AB_TEXTURES, AB_PARTIAL, AB_LOOKUP, AB_RT_TRIM, AB_INDEX_RUNS, AB_LOOKASIDE, AB_ENC_TRIM };
+    enum { AB_NONE, AB_BUFFERS, AB_ENCODE, AB_TEXTURES, AB_PARTIAL, AB_LOOKUP, AB_RT_TRIM, AB_INDEX_RUNS, AB_LOOKASIDE, AB_ENC_TRIM, AB_DRAW_TRIM };
     static const int ab = [] {
         auto on = [](const char* name) { const char* e = getenv(name); return e && !strcmp(e, "1"); };
         return on("WWHD_ENCODE_AB")    ? AB_ENCODE
@@ -1353,6 +1356,7 @@ static void ab_frame() {
                : on("WWHD_INDEX_RUNS_AB") ? AB_INDEX_RUNS
                : on("WWHD_LOOKASIDE_AB") ? AB_LOOKASIDE
                : on("WWHD_ENCODE_TRIM_AB") ? AB_ENC_TRIM
+               : on("WWHD_DRAW_TRIM_AB") ? AB_DRAW_TRIM
                                        : AB_NONE;
     }();
     if (ab == AB_NONE || (ab == AB_ENCODE && !g_eq)) return;
@@ -1380,6 +1384,7 @@ static void ab_frame() {
         uint64_t runs, runPieces, runCopied, runRefused;
         LookasideCounts look;
         uint64_t records, rasterSkipped;
+        ProgramChecks programs;
     };
     auto take = [] {
         Mark m;
@@ -1428,6 +1433,7 @@ static void ab_frame() {
         m.look = lookaside_counts();
         m.records = g_eq_records_all.load(std::memory_order_relaxed);
         m.rasterSkipped = g_raster_skipped_all.load(std::memory_order_relaxed);
+        m.programs = program_checks();
         return m;
     };
     static Mark start = take();
@@ -1437,6 +1443,18 @@ static void ab_frame() {
     const double secs = now.wall - start.wall;
     const double frames = std::max<double>(1, (double)(now.frame - start.frame));
     const double gpuFrames = std::max<double>(1, (double)(now.gpuFrames - start.gpuFrames));
+    if (ab == AB_DRAW_TRIM) {
+        const double draws = std::max<double>(1, (double)(now.draws - start.draws));
+        LOG("[drawtrim-ab] %s: %.0f%% CPU, %.2f ms/frame, render thread %.2f ms/frame (%.3f us/draw, %.0f draws/frame), GPU busy %.2f ms/frame; "
+            "programs/frame: %.1f hashed, %.1f found unwritten; %.1f write faults/frame (%.1f s, window %d)",
+            g_draw_trim ? "on" : "off", 100 * (now.cpu - start.cpu) / secs, 1000 * secs / frames, 1000 * (now.rt - start.rt) / frames,
+            1e6 * (now.rt - start.rt) / draws, draws / frames, (now.gpuNs - start.gpuNs) / 1e6 / gpuFrames,
+            (now.programs.hashed - start.programs.hashed) / frames, (now.programs.unwritten - start.programs.unwritten) / frames,
+            (now.faults - start.faults) / frames, secs, ++window);
+        g_draw_trim = !g_draw_trim;
+        start = now;
+        return;
+    }
     if (ab == AB_TEXTURES) {
         const char* mode = texture_churn_on() ? "churn" : "armed";
         LOG("[textures-ab] %s: %.0f%% CPU, %.2f ms/frame, render thread %.2f ms/frame, GPU busy %.2f ms/frame; per frame %.1f write "
@@ -1732,6 +1750,7 @@ void swap() {
             g_copy_gpu.exchange(0) / 300.0, g_copy_cpu.exchange(0) / 300.0, g_copy_cpu_bytes.exchange(0) / 300.0 / 1048576.0,
             g_write_backs.exchange(0) / 300.0, g_write_back_bytes.exchange(0) / 300.0 / 1048576.0, g_write_backs_sync.exchange(0) / 300.0, queries / 300.0,
             cond / 300.0);
+        alias_census_report();
         extern std::atomic<uint64_t> g_probe_draws_apart, g_probe_draws_main;
         LOG("[gfx] last 300 frames: readback probe draws %.2f/frame on the probe queue, %.2f/frame on the main queue",
             g_probe_draws_apart.exchange(0) / 300.0, g_probe_draws_main.exchange(0) / 300.0);

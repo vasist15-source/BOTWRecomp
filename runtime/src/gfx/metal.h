@@ -263,6 +263,12 @@ bool buffers_share();
 bool buffers_batch();
 // the render thread's per-draw trims (metal_main.mm: WWHD_RT_TRIM=0 off, WWHD_RT_TRIM_AB=1 alternates). Render thread.
 bool rt_trim_on();
+// programs hashed (metal_draw.mm program_hash), and those a write check found unchanged instead
+struct ProgramChecks { uint64_t hashed, unwritten; };
+ProgramChecks program_checks();
+// WWHD_ALIAS_CENSUS=1: copies between surfaces of one guest address made because a draw binds one as its target
+extern uint64_t g_target_sync_copies, g_target_sync_bytes;
+void alias_census_report();
 void rt_trim_applied(bool on);  // metal_draw.mm: what follows the switch outside metal_main.mm (the profiler)
 // shader lookups of each stage ([0] vertex, [1] pixel) since the start (metal_draw.mm get_shader)
 struct ShaderLookups { uint64_t fast[2], full[2], same[2]; };

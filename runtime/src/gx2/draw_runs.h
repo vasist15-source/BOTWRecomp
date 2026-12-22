@@ -185,7 +185,7 @@ inline bool write_changes(const uint32* p, uint32 n) {
     if (!n) return false;
     const uint32 first = p[0], count = n - 1;
     if (first >= kNumRegs || count > kNumRegs - first) return true;
-    return memcmp(&g_regs[first], p + 1, count * 4) != 0;
+    return !same_short(&g_regs[first], p + 1, count * 4);
 }
 
 // The hook (top of execute_one): true when the command was taken into a run. Every other command first draws what

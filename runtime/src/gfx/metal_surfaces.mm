@@ -979,9 +979,16 @@ bool probe_capturing();
 void probe_surface(Surface* s, uint32_t slice, uint32_t mip, const char* what);
 static void gpu_copy_impl(Surface* src, uint32_t srcSlice, uint32_t srcMip, uint32_t sx, uint32_t sy, Surface* dst, uint32_t dstSlice,
                           uint32_t dstMip, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
+// WWHD_ALIAS_CENSUS=1 (metal_draw.mm alias_census_draw): target_view is bringing a render target up to date
+static bool g_target_sync = false;
+uint64_t g_target_sync_copies = 0, g_target_sync_bytes = 0;
 // F12 capture: copies into the probed surface are recorded (colorprobe.log), like the draws that write it
 static void gpu_copy(Surface* src, uint32_t srcSlice, uint32_t srcMip, uint32_t sx, uint32_t sy, Surface* dst, uint32_t dstSlice, uint32_t dstMip,
                      uint32_t dx, uint32_t dy, uint32_t w, uint32_t h) {
+    if (g_target_sync) {
+        g_target_sync_copies++;
+        g_target_sync_bytes += (uint64_t)w * h * dst->fmt.hostBytesPerBlock;
+    }
     gpu_copy_impl(src, srcSlice, srcMip, sx, sy, dst, dstSlice, dstMip, dx, dy, w, h);
     if (probe_capturing() && dst && dst->addr == probe_addr()) {
         char what[200];
@@ -1832,7 +1839,10 @@ static TexView* target_view(uint32_t addr, uint32_t width, uint32_t height, uint
     }
     Surface* t = v->tex;
     if (t->swizzle != swizzle) t->lastRenderTargetSwizzle = swizzle;
+    static const bool census = getenv("WWHD_ALIAS_CENSUS") != nullptr;
+    g_target_sync = census;
     update_to_latest(t);
+    g_target_sync = false;
     // the internal resolution (or aspect ratio) changed since it was made: reallocate it
     rescale(t);
     return v;

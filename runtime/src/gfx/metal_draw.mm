@@ -27,6 +27,7 @@ extern "C" uint64_t g_shader_gen_stage[2];  // gx2_core.cpp: the same per stage 
 #include "render_prof.h"
 #include "gx2/gx2_cmd.h"
 #include "write_watch.h"
+#include "same_bytes.h"
 #include "gfx/upload_pool.h"
 #include "platform/host.h"
 #include "metal.h"
@@ -250,9 +251,14 @@ struct ProgramHash {
     uint64_t hash;
     uint64_t frame;
     uint64_t useKey = 0;  // the program `use` was learned for (program_use: skips the locked lookup)
+    uint64_t stamp = 0;       // write_watch stamp taken before `hash` was computed (armed)
+    uint64_t churnFrame = 0;  // the last time a write to its pages was seen
+    uint32_t churn = 0;       // such writes in close succession: from 4 on it is hashed every frame again
+    bool armed = false;
     struct ProgramUse use;
 };
 static std::unordered_map<uint32_t, ProgramHash> g_program_hashes;
+static ProgramChecks g_program_checks{};
 static ProgramHash* g_program_hash_last = nullptr;  // the entry of the latest program_hash call
 // rt_trim_on: the entries of recent programs by address, in front of the map (a lookup there cost a modulo by
 // its prime bucket count and a walk of the bucket). Entries are never erased, so a kept pointer stays good.
@@ -273,13 +279,39 @@ static uint64_t program_hash(uint32_t addr, uint32_t size) {
     }
     auto& e = *ep;
     g_program_hash_last = &e;
-    if (e.size != size || e.frame != R.frame) {
-        e.size = size;
-        e.hash = hash_bytes(mem::ptr(addr), size);
+    if (e.size == size && e.frame == R.frame) return e.hash;
+    // Draw trims: a program whose pages were not written since it was hashed still has that hash (write_watch.h, as for
+    // textures), so its first use in a frame need not hash its few KB again.
+    const bool unwritten = e.armed && e.size == size && !wwatch::written_since(addr, size, e.stamp);
+    if (g_draw_trim && unwritten) {
         e.frame = R.frame;
+        g_program_checks.unwritten++;
+        return e.hash;
     }
-    return e.hash;
+    if (g_draw_trim && wwatch::active()) {
+        if (e.armed && !unwritten) {
+            e.churn = R.frame - e.churnFrame < 600 ? e.churn + 1 : 1;
+            e.churnFrame = R.frame;
+        } else if (e.churn >= 4 && R.frame - e.churnFrame >= 600) {
+            e.churn = 0;
+        }
+        e.armed = e.churn < 4;  // (pages it shares with data written all the time are not protected over and over)
+        if (e.armed) e.stamp = wwatch::arm(addr, size);  // before the hash: a write during it counts
+    }
+    const uint64_t h = hash_bytes(mem::ptr(addr), size);
+    // the off windows of the A/B check the on windows
+    static int missed = 0;
+    if (!g_draw_trim && unwritten && h != e.hash && missed++ < 20)
+        LOG("[gfx] program %08X+%X changed without a write seen: %016llx -> %016llx", addr, size, (unsigned long long)e.hash,
+            (unsigned long long)h);
+    if (!g_draw_trim && !unwritten) e.armed = false;
+    e.size = size;
+    e.hash = h;
+    e.frame = R.frame;
+    g_program_checks.hashed++;
+    return h;
 }
+ProgramChecks program_checks() { return g_program_checks; }
 static uint64_t hash_regs(const uint32_t* regs, uint32_t first, uint32_t count, uint64_t h) {
     return hash_bytes(&regs[first], count * 4, h);
 }
@@ -2325,7 +2357,7 @@ static inline void bc_buffer(id<MTLRenderCommandEncoder> enc, bool vertex, BufRe
 static inline void bc_bytes(id<MTLRenderCommandEncoder> enc, bool vertex, const void* data, size_t n, uint32_t i) {
     if (i < BindCache::kSlots) {
         auto& last = g_bc.bytes[!vertex][i];
-        if (g_bc.buf[!vertex][i] == kBytes && last.size() == n && !memcmp(last.data(), data, n)) return;
+        if (g_bc.buf[!vertex][i] == kBytes && last.size() == n && same_short(last.data(), data, n)) return;
         g_bc.buf[!vertex][i] = kBytes;
         last.assign((const uint8_t*)data, (const uint8_t*)data + n);
     }
@@ -3596,6 +3628,53 @@ void report_skips() {
 
 bool probe_draw_eligible(Surface* const* colors, const Surface* depth, Surface* const* sampled, int nSampled);
 void probe_draw_done(Surface* s);
+// WWHD_ALIAS_CENSUS=1: draws whose targets were first brought up to date from another surface at the same guest address
+// (metal_surfaces.mm update_from_dynamic), by whether the draw could replace all of the target anyway: a single quad
+// with the whole target in its viewport and scissor, every channel written, no blending and no depth buffer. Such a
+// copy is wasted if the quad does cover the target; this counts candidates, it proves nothing.
+struct AliasRow { uint64_t draws = 0, copies = 0, bytes = 0; uint32_t w = 0, h = 0, format = 0; bool full = false; };
+static std::map<std::tuple<uint32_t, uint32_t, uint32_t>, AliasRow> g_alias_rows;  // target, its size, pixel shader
+static void alias_census_draw(const uint32_t* regs, uint32_t prim, uint32_t count, Surface* const* colors, Surface* depth, const RasterState& rs,
+                              uint32_t w, uint32_t h, uint64_t copies, uint64_t bytes) {
+    Surface* t = depth;
+    bool channels = true;
+    for (int i = 7; i >= 0; i--)
+        if (colors[i]) {
+            t = colors[i];
+            channels = channels && ((regs[REGADDR::CB_TARGET_MASK] >> (i * 4)) & 0xF) == 0xF;
+        }
+    if (!t) return;
+    const bool blend = (regs[REGADDR::CB_COLOR_CONTROL] >> 8) & 0xFF;
+    const double x0 = std::min(rs.vp.originX, rs.vp.originX + rs.vp.width), x1 = std::max(rs.vp.originX, rs.vp.originX + rs.vp.width);
+    const double y0 = std::min(rs.vp.originY, rs.vp.originY + rs.vp.height), y1 = std::max(rs.vp.originY, rs.vp.originY + rs.vp.height);
+    const bool covers = x0 < 1 && y0 < 1 && x1 > w - 1.0 && y1 > h - 1.0 && !rs.scissor.x && !rs.scissor.y && rs.scissor.width == w &&
+                        rs.scissor.height == h;
+    AliasRow& r = g_alias_rows[{t->addr, t->width << 16 | t->height, regs[mmSQ_PGM_START_PS] << 8}];
+    r.full = (prim == 0x11 || prim == 0x13 || prim == 4 || prim == 5 || prim == 6) && count <= 6 && covers && channels && !blend && !depth;
+    r.draws++;
+    r.copies += copies;
+    r.bytes += bytes;
+    r.w = t->width, r.h = t->height, r.format = t->format;
+}
+void alias_census_report() {
+    if (g_alias_rows.empty()) return;
+    uint64_t copies = 0, bytes = 0, fullCopies = 0, fullBytes = 0;
+    std::vector<std::pair<uint64_t, std::string>> rows;
+    for (auto& [k, r] : g_alias_rows) {
+        copies += r.copies, bytes += r.bytes;
+        if (r.full) fullCopies += r.copies, fullBytes += r.bytes;
+        char t[160];
+        snprintf(t, sizeof t, "%08X %ux%u f%X PS %08X: %.2f copies/frame, %.2f MiB/frame, %s", std::get<0>(k), r.w, r.h, r.format, std::get<2>(k),
+                 r.copies / 300.0, r.bytes / 300.0 / 1048576.0, r.full ? "could cover the target" : "partial, blended or with depth");
+        rows.push_back({r.bytes, t});
+    }
+    LOG("[alias-census] last 300 frames: %.1f copies/frame into targets (%.1f MiB/frame), %.1f (%.1f MiB) before a draw that could cover the "
+        "target", copies / 300.0, bytes / 300.0 / 1048576.0, fullCopies / 300.0, fullBytes / 300.0 / 1048576.0);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < rows.size() && i < 16; i++) LOG("[alias-census]   %s", rows[i].second.c_str());
+    g_alias_rows.clear();
+}
+
 void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr, uint32_t baseVertex,
           uint32_t instances) {
     g_log_uniforms = false;
@@ -3677,6 +3756,7 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
     // can leave earlier lookups of this draw stale: everything is looked up again.
     static Surface* sampled[64];
     int nSampled = 0;
+    const uint64_t syncCopies = g_target_sync_copies, syncBytes = g_target_sync_bytes;
     TexView* colorViews[8] = {};
     TexView* depthView = nullptr;
     const bool wantDepth = LatteMRT::GetActiveDepthBufferMask(lcr);
@@ -3926,6 +4006,8 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
         if (ex <= sx || ey <= sy) { g_skip[SK_SCISSOR]++; return; }
         rs.scissor = MTLScissorRect{sx, sy, ex - sx, ey - sy};
     }
+    if (g_target_sync_copies != syncCopies)
+        alias_census_draw(regs, prim, count, colors, depth, rs, w, h, g_target_sync_copies - syncCopies, g_target_sync_bytes - syncBytes);
     q_raster(rs);
     rprof::mark(rprof::kRecord);
     rprof::UploadKind vertexUploads(rprof::kUpVertex);
