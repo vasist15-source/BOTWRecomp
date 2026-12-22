@@ -151,6 +151,7 @@ final class Installer: ObservableObject {
     @Published var otherFolder: String = ""
     @Published var copyGame = false
     @Published var keepBuild = false
+    @Published var prepareShaders = true
     @Published var scanning = false
     @Published var scanNote = ""
 
@@ -311,6 +312,7 @@ final class Installer: ObservableObject {
         for k in Kind.allCases { if let p = paths[k], !p.isEmpty { args += ["--\(k.rawValue)", p] } }
         if copyGame { args.append("--copy-game") }
         if keepBuild { args.append("--keep-build") }
+        if prepareShaders { args.append("--prepare-shaders") }
         steps = []
         log = []
         overall = 0
@@ -645,6 +647,13 @@ struct SetupView: View {
                 }
             }
             .onChange(of: m.copyGame) { _ in m.refreshRequirements() }
+            Toggle(isOn: $m.prepareShaders) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Prepare effect shaders (a few minutes)")
+                    Text("Less stutter the first time fire, magic and other effects appear. Without it, they are prepared as you play.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Toggle(isOn: $m.keepBuild) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Keep the build files (about 1.5 GB)")

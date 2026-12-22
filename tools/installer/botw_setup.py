@@ -71,6 +71,7 @@ FUNCS_PER_FILE = 30000  # as tools/probe_recomp.py; build/gen of the dev checkou
 
 # rough durations on an M-series Mac with 10 cores, for the time estimate before a step reports progress
 EST_RECOMP = 140.0  # with the code-quality passes (crlive.py, leaflocal.py); about 27 s without
+EST_SHADERS = 120.0  # compiling the game's effect shaders (--prepare-shaders)
 EST_COMPILE_CPU = 2600.0  # CPU seconds: the generated code ~2200, the runtime ~300, then the link
 
 
@@ -590,6 +591,8 @@ class Installer:
         else:
             plan += [("configure", "Preparing the build"), ("compile", "Compiling the game")]
         plan.append(("bundle", "Creating %s" % APP_NAME))
+        if a.prepare_shaders:
+            plan.append(("shaders", "Preparing effect shaders"))
         if a.save:
             plan.append(("save", "Importing your save"))
         if not a.keep_build:
@@ -597,7 +600,7 @@ class Installer:
         self.steps = plan
         cores = max(1, min(self.jobs, os.cpu_count() or 1))
         self.estimates = {"check": 3, "copy": 60, "recompile": EST_RECOMP, "configure": 15,
-                          "compile": EST_COMPILE_CPU / (cores * 0.85), "link": 20, "bundle": 5, "save": 2, "cleanup": 5}
+                          "compile": EST_COMPILE_CPU / (cores * 0.85), "link": 20, "bundle": 5, "shaders": EST_SHADERS, "save": 2, "cleanup": 5}
         self.emit(event="plan", steps=[{"id": s, "title": t} for s, t in plan], overall_eta=self.overall_eta())
         signal.signal(signal.SIGTERM, self.cancel)
         signal.signal(signal.SIGINT, self.cancel)
@@ -614,6 +617,8 @@ class Installer:
                 self.do_configure()
                 self.do_compile()
             app = self.do_bundle()
+            if a.prepare_shaders:
+                self.do_prepare_shaders(app)
             if a.save:
                 self.step("save")
                 import_save(self.save_user, self.log)
@@ -957,6 +962,33 @@ class Installer:
         self.step_done("bundle")
         return app
 
+    def do_prepare_shaders(self, app):
+        """Has the new app compile the effect shaders in the player's game files, so macOS already has them when
+        an effect is first drawn (runtime/src/gfx/effect_shaders.h). Run from the app: macOS keeps compiled
+        shaders per app. The game plays the same without it, so a failure here is only noted."""
+        self.step("shaders")
+        a = self.args
+        paths = getattr(self, "paths", None) or {"base": a.base, "update": a.update, "dlc": a.dlc or ""}
+        cmd = [os.path.join(app, "Contents", "MacOS", "wwhd"), "--game", paths["update"], "--base", paths["base"],
+               "--save", SAVE, "--prepare-shaders"]
+        if paths["dlc"]:
+            cmd += ["--aoc", paths["dlc"]]
+
+        def on_line(line):
+            m = re.search(r"\[prepare\] (\d+) of (\d+)$", line)
+            if not m:
+                return False
+            self.progress(int(m.group(1)) / max(int(m.group(2)), 1), "effect shaders")
+            return True
+
+        try:
+            self.run(cmd, cwd=LOGS, on_line=on_line)
+            self.step_done("shaders")
+        except (StepError, OSError) as e:
+            self.log("The effect shaders could not be prepared; the game compiles them as it meets them. %s"
+                     % getattr(e, "message", e))
+            self.step_done("shaders", detail="skipped")
+
 
 class StepError(Exception):
     def __init__(self, message, tail="", title=""):
@@ -1083,6 +1115,8 @@ def main(argv):
     i.add_argument("--dest", default=os.path.join(HOME, "Applications"))
     i.add_argument("--copy-game", action="store_true", help="copy the game files to ~/Library/Application Support/BotW/game")
     i.add_argument("--keep-build", action="store_true", help="keep the generated code and build for a faster rebuild")
+    i.add_argument("--prepare-shaders", action="store_true",
+                   help="compile the game's effect shaders now, for less stutter the first time an effect is drawn")
     i.add_argument("--jobs", type=int, default=0)
     r = sub.add_parser("recomp")
     r.add_argument("rpx")

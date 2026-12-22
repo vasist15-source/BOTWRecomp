@@ -3109,6 +3109,7 @@ void recipe_strides(PipelineRecipe& r, const uint32_t* words, const LatteFetchSh
         r.strides[b] = wide_fetch_keys() ? words[b] : buffers & (1u << b) ? words[b] & (0xFFFFu << 11) : 0;
 }
 std::vector<PipelineRecipe> g_pending_pipelines;
+FILE* g_report_dump = nullptr;  // --shader-cache-report with WWHD_REPORT_DUMP=FILE: the keys, to compare with --prepare-shaders'
 // hashes of the pipeline recipes already in the cache file or head start, so a pipeline the game asks
 // for before its queued recipe is built isn't appended again
 std::unordered_set<uint64_t> g_known_pipelines;
@@ -3312,7 +3313,9 @@ static void cache_load() {
             if (vertex && !fs) continue;
             if (vertex) g_fetch.emplace(fetch_wide_key(regs.data()), FetchShaderEntry{fs, fsKey});  // its name in older caches
             const size_t before = g_translations;
-            get_shader_uncached(regs.data(), vertex, fs, fsKey);
+            Shader* made = get_shader_uncached(regs.data(), vertex, fs, fsKey);
+            // WWHD_REPORT_DUMP=FILE (--shader-cache-report): each shader record's place in the file and its key
+            if (g_report_dump && made) fprintf(g_report_dump, "shader %zu %u %016llx %016llx\n", shaders, vertex, (unsigned long long)made->key, (unsigned long long)fsKey);
             if (g_translations > before) keepShaders.push_back(Rec{{hdr[0], hdr[1], hdr[2]}, std::move(comp)});
             shaders++;
         }
@@ -4408,6 +4411,47 @@ bool headstart_queue_pipeline(const uint8_t* raw, size_t size) {
     return true;
 }
 
+// `--prepare-shaders` (shader_headstart.mm): the two shaders and the pipeline of one draw whose registers are
+// in regs, with its programs and fetch shader in guest memory and its targets' surface formats (color[8],
+// depth). Translated now; compiled now with compileNow, the pipeline queued like a recorded recipe. dump: the
+// keys, as --shader-cache-report writes them.
+bool headstart_draw(const uint32_t* regs, const uint32_t* formats, bool compileNow, FILE* dump) {
+    const bool replaying = g_cache_replaying, defer = g_defer_compiles;
+    g_cache_replaying = true;
+    g_defer_compiles = true;
+    uint64_t fsKey = 0;
+    LatteFetchShader* fs = get_fetch_shader(regs, &fsKey);
+    Shader* vs = fs ? get_shader_uncached(regs, true, fs, fsKey) : nullptr;
+    Shader* ps = fs ? get_shader_uncached(regs, false, fs, fsKey) : nullptr;
+    const bool ok = vs && ps && vs->state != CS_FAILED && ps->state != CS_FAILED;
+    if (ok) {
+        g_fetch.emplace(fetch_wide_key(regs), FetchShaderEntry{fs, fsKey});
+        for (Shader* s : {vs, ps})
+            if (compileNow && s->state == CS_DEFERRED) compile_deferred(s);
+        PipelineRecipe r{};
+        r.vsKey = vs->key, r.psKey = ps->key, r.fsKey = fsKey;
+        for (int i = 0; i < 8; i++) r.tf.color[i] = formats[i], r.blend[i] = regs[REGADDR::CB_BLEND0_CONTROL + i];
+        r.tf.depth = formats[8];
+        r.colorControl = regs[REGADDR::CB_COLOR_CONTROL];
+        r.targetMask = regs[REGADDR::CB_TARGET_MASK];
+        uint32_t words[16];
+        for (int i = 0; i < 16; i++) words[i] = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + i * 7 + 2];
+        recipe_strides(r, words, fs);
+        if (g_known_pipelines.insert(hash_bytes(&r, sizeof r)).second) {
+            g_pending_pipelines.push_back(r);
+            if (dump) {
+                fprintf(dump, "pipeline %016llx %016llx %016llx", (unsigned long long)r.vsKey, (unsigned long long)r.psKey, (unsigned long long)r.fsKey);
+                const uint32_t* w = (const uint32_t*)&r;
+                for (size_t i = offsetof(PipelineRecipe, tf) / 4; i < sizeof r / 4; i++) fprintf(dump, " %x", w[i]);
+                fputc('\n', dump);
+            }
+        }
+    }
+    g_cache_replaying = replaying;
+    g_defer_compiles = defer;
+    return ok;
+}
+
 // `--warm-shaders`: build the queued pipelines whose shaders are compiled, keeping at most
 // maxInFlight compiles running. Returns the number still queued (waiting for their shaders).
 size_t headstart_build_pipelines(int maxInFlight, size_t& built, size_t& dropped) {
@@ -4423,6 +4467,7 @@ size_t headstart_build_pipelines(int maxInFlight, size_t& built, size_t& dropped
 // WWHD_WIDE_FETCH_KEYS=1 the same file is counted under the old fetch keys.
 int cache_report() {
     g_cache_report = true;
+    if (const char* dump = getenv("WWHD_REPORT_DUMP")) g_report_dump = fopen(dump, "w");
     cache_load();
     size_t vs = 0, ps = 0, failed = 0, srcBytes = 0;
     std::unordered_set<const Shader*> seen;
@@ -4453,7 +4498,15 @@ int cache_report() {
         pipelines.insert(pipeline_key(regs.data(), vi->second, pi->second, fi->second.key, r.tf, cfmt, dfmt, r.targetMask));
         Shader* pair[2] = {vi->second, pi->second};
         pairs.insert(hash_bytes(pair, sizeof pair));
+        if (g_report_dump) {
+            fprintf(g_report_dump, "pipeline %016llx %016llx %016llx", (unsigned long long)vi->second->key, (unsigned long long)pi->second->key,
+                    (unsigned long long)fi->second.key);
+            const uint32_t* w = (const uint32_t*)&r;
+            for (size_t i = offsetof(PipelineRecipe, tf) / 4; i < sizeof r / 4; i++) fprintf(g_report_dump, " %x", w[i]);
+            fputc('\n', g_report_dump);
+        }
     }
+    if (g_report_dump) fclose(g_report_dump);
     if (g_key_checks)
         LOG("[gfx shader key] %llu recorded states translated again and compared with the shader they share, %llu violations",
             (unsigned long long)g_key_checks, (unsigned long long)g_key_violations);

@@ -68,7 +68,8 @@ and the `BotW` folders above.
 - **"Game files missing" at launch:** the drive or folder with your dump moved. Reconnect it, or run
   the installer again. Tick *Copy the game files to this Mac* if you want the app to work without it.
 - **Stutter the first time an effect appears:** its shaders are compiling. They're cached, so it
-  won't happen again.
+  won't happen again. *Prepare effect shaders* in the installer (`--prepare-shaders` in Terminal)
+  compiles most of the effects' shaders while installing: a few minutes and about 300 MB of macOS's shader cache.
 
 Bug reports: https://github.com/vasist15-source/BOTWRecomp/issues (include your Mac model).
 

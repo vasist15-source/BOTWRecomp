@@ -65,6 +65,7 @@ namespace gfxvk { int android_display_smoke_test(); void save_renderer_caches();
 #endif
 #ifdef WWHD_HAS_METAL
 int gfx_headstart_warm();  // gfx/shader_headstart.mm
+int gfx_prepare_effect_shaders();  // gfx/shader_headstart.mm
 int gfx_cache_report();   // gfx/metal_draw.mm
 namespace gfx { int readback_test(); }
 #endif
@@ -399,7 +400,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    bool warm_shaders = false;
+    bool warm_shaders = false, prepare_shaders = false;
     bool shader_cache_report = false;
 #ifdef WWHD_HAS_METAL
     bool metal_readback_test = false;
@@ -417,6 +418,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--aoc") && i + 1 < argc) config::aoc_dir = argv[++i];
         else if (!strcmp(argv[i], "--trace")) g_trace_hle = true;
         else if (!strcmp(argv[i], "--warm-shaders")) warm_shaders = true;
+        else if (!strcmp(argv[i], "--prepare-shaders")) prepare_shaders = true;
         else if (!strcmp(argv[i], "--shader-cache-report")) shader_cache_report = true;
 #ifdef WWHD_HAS_METAL
         else if (!strcmp(argv[i], "--metal-readback-test")) metal_readback_test = true;
@@ -471,6 +473,19 @@ int main(int argc, char** argv) {
     if (metal_readback_test) {
         int result = 1;
         host::with_autorelease_pool([&] { result = gfx::readback_test(); });
+        return result;
+    }
+    // compile the game's effect shaders ahead of time (the installer's option), then quit. Before the mods
+    // start: this is no game start, and must not count as one that never got going (mods/code_patches.h)
+    if (prepare_shaders) {
+        if (render::requested() != render::Api::Metal) return 1;
+        int result = 1;
+        host::with_autorelease_pool([&] {
+            mem::choose_layout(false);
+            mem::init();
+            render::init();
+            result = gfx_prepare_effect_shaders();
+        });
         return result;
     }
 #endif

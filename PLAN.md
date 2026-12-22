@@ -1087,6 +1087,19 @@ scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No re
   pairs: guest threads -1.42 ms/frame, process CPU -10.6 points, CPU energy -4.6 %/frame; frame rate no better (51.9 ->
   51.0 fps).
 
+### 2026-12-22: effect shaders prepared while installing (optional; play-tested, effects look right)
+- `wwhd --prepare-shaders` reads the effect sets (EFTB) in the player's own files (`gfx/effect_shaders.cpp`), derives the
+  Metal shaders and pipelines their emitters use and compiles them, so macOS's shader cache has them before the first
+  draw. Installer checkbox "Prepare effect shaders" (on), `botw_setup.py --prepare-shaders`; a failure is only noted.
+- Compared with a recorded play cache: 811 of 812 effect vertex shaders, 416 of 421 pixel shaders and 871 of 897
+  pipelines come out the same. Materials aren't covered: the archives hold far more than is drawn, and don't say which.
+- Installer step on an app with an empty Metal cache: 5,169 programs, 8,775 pipelines in 91 s (M4, busy with other
+  builds), 5 s when run again; 295 MB of macOS's cache. How much less an effect stutters in play: not
+  measured against a run without it; one session after preparing met 14 new shaders and waited 3 ms for compiles in all.
+- Fixed on the way: binding a vertex shader now clears the attribute slots it doesn't name (`SQ_VTX_SEMANTIC_CLEAR`).
+  Left over from the shader before, they made one effect program compile again for each shader it followed (917 -> 812
+  effect vertex shaders in the recorded cache). Effects recorded before this compile once more when next seen.
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.

@@ -22,7 +22,8 @@ Wild are trademarks of Nintendo.
 
 **Status: Fully playable.** It boots, plays the intro and the Great Plateau, with menus, NPCs,
 sound, movie cutscenes, saving and the DLC, at the game's own 30 fps, 60 fps, 120 fps and uncapped on an M4 MacBook Air. Expect
-rough edges: stutter the first time new effects are drawn (shaders are compiled then, and cached).
+rough edges: stutter the first time something new is drawn (shaders are compiled then, and cached). The
+installer can prepare the shaders of effects such as fire and magic beforehand (*Prepare effect shaders*).
 
 ## Play it on your Mac
 

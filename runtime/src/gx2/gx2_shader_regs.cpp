@@ -59,6 +59,10 @@ static void bind_vs(Regs& regs, uint32 vs) {
     if (nsem > 0) {
         regs[mmSQ_VTX_SEMANTIC_CLEAR] = 0xFFFFFFFF;
         for (uint32 i = 0; i < nsem; i++) regs[mmSQ_VTX_SEMANTIC_0 + i] = ld32(vs + VS_SEMANTIC + 4 * i);
+        // what the clear does on the GPU: the slots this shader doesn't name are empty. Left as they were, an
+        // attribute the shader doesn't read was imported wherever the shader before had it, and one program
+        // was translated and compiled again for each shader it followed.
+        for (uint32 i = nsem; i < 32; i++) regs[mmSQ_VTX_SEMANTIC_0 + i] = 0xFFFFFFFF;
     }
 }
 

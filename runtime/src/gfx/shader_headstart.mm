@@ -8,6 +8,9 @@
 //   type 3 (speculative): other archive programs with states of the same shader family; only
 //                     `wwhd --warm-shaders` compiles them, to fill the macOS Metal shader cache
 // `wwhd --warm-shaders` compiles all three kinds.
+// `wwhd --prepare-shaders` (the installer's "Prepare effect shaders") needs no such file:
+// it compiles the effect shaders and pipelines it derives from the game files alone (effect_shaders.h), so the
+// macOS Metal shader cache already has them when an effect is first drawn.
 // WWHD_HEADSTART=<file> overrides the location, WWHD_HEADSTART=0 disables it.
 #include <chrono>
 #include <thread>
@@ -17,7 +20,10 @@
 #include <zlib.h>
 
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
+#include "effect_shaders.h"
+#include "gx2/gx2_regs.h"
 #include "metal.h"
+#include "ppc.h"
 #include "runtime.h"
 
 namespace gfx {
@@ -26,6 +32,7 @@ bool headstart_translate(const uint32_t* regs, bool vertex, bool compileNow);  /
 size_t headstart_compiling();                                                   // metal_draw.mm
 bool headstart_queue_pipeline(const uint8_t* raw, size_t size);                 // metal_draw.mm
 size_t headstart_build_pipelines(int maxInFlight, size_t& built, size_t& dropped);  // metal_draw.mm
+bool headstart_draw(const uint32_t* regs, const uint32_t* formats, bool compileNow, FILE* dump);  // metal_draw.mm
 
 namespace {
 constexpr uint32_t kRecShader = 1, kRecPipeline = 2, kRecSpeculative = 3;
@@ -151,6 +158,114 @@ int headstart_warm() {
     return 0;
 }
 
+
+// `wwhd --prepare-shaders`: see the top of this file. Prints "[prepare] N of M" as it goes (the installer's
+// progress bar). WWHD_REPORT_DUMP=FILE only writes the shader and pipeline keys, compiling nothing
+// (to compare with those of a recorded cache: --shader-cache-report with the same variable).
+int prepare_effect_shaders() {
+    using Latte::REGADDR;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::string> dirs;
+    for (const std::string* d : {&config::base_dir, &config::game_dir, &config::aoc_dir})
+        if (!d->empty()) dirs.push_back(*d + "/content");
+    const effects::Collection c = effects::collect(dirs);
+    LOG("[prepare] %zu effect sets in %zu files (%zu unreadable): %zu programs, %zu draws (%.0f ms)", c.sets, c.files, c.unreadable,
+        c.programs.size(), c.draws.size(), ms_since(t0));
+    if (c.draws.empty()) return 1;
+    const char* dumpPath = getenv("WWHD_REPORT_DUMP");
+    FILE* dump = dumpPath ? fopen(dumpPath, "w") : nullptr;
+
+    // a program's GX2 structure in guest memory, pointing at its code; a vertex program's fetch shader
+    struct Placed { uint32_t header = 0, fetch = 0, fetchSize = 0; uint32_t strides[16] = {}; std::vector<effects::Sampler> samplers; };
+    std::vector<Placed> placed(c.programs.size());
+    std::unordered_map<std::string, uint32_t> pool;
+    size_t unknownLayout = 0;
+    for (size_t i = 0; i < c.programs.size(); i++) {
+        const effects::Program& p = c.programs[i];
+        Placed& at = placed[i];
+        at.samplers = effects::samplers(p);
+        if (p.vertex) {
+            const auto fs = effects::fetch_shader(p, at.strides);
+            if (fs.empty()) { unknownLayout++; continue; }
+            at.fetch = guest_copy(pool, fs.data(), (uint32_t)fs.size());
+            at.fetchSize = (uint32_t)fs.size();
+        }
+        at.header = guest_copy(pool, p.header.data(), (uint32_t)p.header.size());
+    }
+    std::vector<uint32_t> code(c.programs.size());
+    for (size_t i = 0; i < c.programs.size(); i++) code[i] = guest_copy(pool, c.programs[i].code.data(), (uint32_t)c.programs[i].code.size());
+
+    static std::vector<uint32_t> regs(0x10000);
+    size_t failed = 0, done = 0, built = 0, dropped = 0;
+    auto lastLine = t0;
+    auto progress = [&](bool force) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - lastLine < std::chrono::milliseconds(500)) return;
+        lastLine = now;
+        // a pipeline takes longer than its two shaders; both halves of the bar move steadily enough
+        LOG("[prepare] %zu of %zu", std::min(done + built + dropped, c.draws.size() * 2), c.draws.size() * 2);
+    };
+    for (const effects::Draw& d : c.draws) {
+        done++;
+        const Placed &v = placed[d.vs], &p = placed[d.ps];
+        if (!v.header) continue;
+        std::fill(regs.begin(), regs.end(), 0);
+        // what every effect draw in the game has (recorded in play), then the programs' own registers
+        regs[REGADDR::SQ_CONFIG] = 0x1B000008;
+        regs[REGADDR::PA_CL_VTE_CNTL] = 0x43F;
+        regs[REGADDR::PA_CL_CLIP_CNTL] = 0x1000000;
+        regs[REGADDR::SX_ALPHA_TEST_CONTROL] = d.alphaTest;
+        regs[REGADDR::VGT_PRIMITIVE_TYPE] = 4;
+        regs[REGADDR::DB_DEPTH_CONTROL] = d.depthTest ? 0x36 : 0x34;
+        regs[mmDB_DEPTH_BASE] = 1;
+        regs[mmDB_DEPTH_INFO] = d.target == effects::Target::Shadow ? 0x20001 : 0x20006;
+        gx2::bind_vertex_shader_regs(regs.data(), v.header);
+        gx2::bind_pixel_shader_regs(regs.data(), p.header);
+        regs[mmSQ_PGM_START_VS] = code[d.vs] >> 8;
+        regs[mmSQ_PGM_START_VS + 1] = uint32_t(c.programs[d.vs].code.size()) >> 3;
+        regs[mmSQ_PGM_START_PS] = code[d.ps] >> 8;
+        regs[mmSQ_PGM_START_PS + 1] = uint32_t(c.programs[d.ps].code.size()) >> 3;
+        regs[mmSQ_PGM_START_FS] = v.fetch >> 8;
+        regs[mmSQ_PGM_START_FS + 1] = v.fetchSize >> 3;
+        for (int i = 0; i < 16; i++) regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + i * 7 + 2] = v.strides[i] << 11;
+        for (auto [list, base] : {std::pair{&v.samplers, uint32_t(REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS)},
+                                  std::pair{&p.samplers, uint32_t(REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS)}})
+            for (const effects::Sampler& s : *list)
+                if (s.unit < 18) regs[base + s.unit * 7] = effects::texture_dim(s.type);
+        uint32_t formats[9];
+        memcpy(formats, effects::target_formats(d.target), sizeof formats);
+        for (int i = 0; i < 8; i++) regs[mmCB_COLOR0_INFO + i] = 0xA007458;  // a float target: every format they draw to reads as one
+        const effects::Blend b = effects::blend_state(d);
+        regs[REGADDR::CB_BLEND0_CONTROL] = b.blend0;
+        for (int i = 1; i < 8; i++) regs[REGADDR::CB_BLEND0_CONTROL + i] = 0x25040504;
+        regs[REGADDR::CB_COLOR_CONTROL] = b.colorControl;
+        regs[REGADDR::CB_TARGET_MASK] = b.targetMask;
+        if (!headstart_draw(regs.data(), formats, !dump, dump)) failed++;
+        else if (!d.depthTest) {  // the pass may then have no depth attachment (LatteMRT::GetActiveDepthBufferMask)
+            formats[8] = 0;
+            headstart_draw(regs.data(), formats, !dump, dump);
+        }
+        if (dump) continue;
+        // keep the number of Metal compiles in flight bounded; the pipelines follow their shaders
+        while (headstart_compiling() > 128) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (done % 32 == 0) headstart_build_pipelines(128, built, dropped);
+        progress(false);
+    }
+    LOG("[prepare] %zu draws translated, %zu failed, %zu programs with an unknown vertex layout (%.1f s)", done - failed, failed,
+        unknownLayout, ms_since(t0) / 1000.0);
+    if (dump) {
+        fclose(dump);
+        return 0;
+    }
+    while (headstart_build_pipelines(128, built, dropped) > 0 || headstart_compiling() > 0) {
+        progress(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    LOG("[prepare] done: %zu pipelines built, %zu not, in %.1f s", built, dropped, ms_since(t0) / 1000.0);
+    return 0;
+}
+
 }  // namespace gfx
 
+int gfx_prepare_effect_shaders() { return gfx::prepare_effect_shaders(); }  // main.cpp: --prepare-shaders
 int gfx_headstart_warm() { return gfx::headstart_warm(); }  // main.cpp: --warm-shaders
