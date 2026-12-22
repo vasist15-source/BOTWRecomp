@@ -1100,6 +1100,11 @@ scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No re
   Left over from the shader before, they made one effect program compile again for each shader it followed (917 -> 812
   effect vertex shaders in the recorded cache). Effects recorded before this compile once more when next seen.
 
+### 2026-12-22: release 0.5.0: lower CPU use, effect shaders prepared, game style menus, amiibo
+- Tag v0.5.0 (afa09f1). Installed from the DMG in a scratch home with "Prepare effect shaders" on: 6 min 4 s in all, the
+  shader step 36 s, and the installed app then finds them all cached (2 s). The release build itself was not played;
+  the same code was, as a dev build. amiibo has still not been play-tested.
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.
