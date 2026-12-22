@@ -78,6 +78,10 @@ void init();
 uint32_t register_host(PpcFunc fn, const char* name);
 void set(uint32_t addr, PpcFunc fn);
 PpcFunc lookup(uint32_t addr);
+// WWHD_GAMECODE_AB: more copies of the game code (core.cpp); copy 0 (A) is this executable's
+int ab_copies();  // 1 without
+int ab_selected();
+void ab_select(int copy);
 }  // namespace dispatch
 
 // call a guest function from host code (on the current guest thread)
@@ -97,6 +101,7 @@ void set_service_core(uint32_t core);
 void host_init_event(uint32_t addr, bool signaled, bool auto_reset);
 void host_signal_event(uint32_t addr);
 void report_sched();  // log per-thread core usage
+double guest_cpu_seconds();  // CPU time of the guest threads so far, those that ended too (macOS; 0 elsewhere)
 void dump_threads(const char* why);  // every guest thread's state (freeze watchdog)
 }  // namespace threads
 struct BlockingScope {

@@ -45,6 +45,7 @@ void write_cstr(uint32_t ea, const std::string& s, uint32_t max) {
 }
 }  // namespace mem
 namespace threads { void block_begin() {} void block_end() {} }
+namespace perflog {void file_read(uint64_t){}}
 namespace wwatch { void host_write_begin(uint32_t, uint32_t) {} void host_write_end(uint32_t, uint32_t) {} }
 
 static int32_t call(const char* name, std::initializer_list<uint32_t> args) {

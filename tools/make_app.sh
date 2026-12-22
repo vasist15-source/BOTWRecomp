@@ -4,7 +4,9 @@
 # Its save folder: BOTW_SAVE if set, else the installed game's (install.plist's save, so a dev build plays
 # the player's own saves), else build/save as tools/run.sh. wwhd is the bundle executable and finds them in
 # Info.plist's BotWLaunch (runtime/src/platform/app_launch.mm). The icon comes from the user's own dump
-# (meta/iconTex.tga).
+# (meta/iconTex.tga). WWHD_GAMECODE_AB=BUNDLE[:BUNDLE] (tools/gamecode_ab.sh) is written into the app's
+# LSEnvironment, so the app runs that A/B of game code builds however it is opened (make the app again
+# without it to end the A/B).
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="${1:-/Applications}"
@@ -17,6 +19,15 @@ SAVE="$BOTW_SAVE"
 INSTALL="$HOME/Library/Application Support/BotW/install.plist"
 [ -n "$SAVE" ] || [ ! -f "$INSTALL" ] || SAVE="$(plutil -extract save raw -o - "$INSTALL" 2>/dev/null)"
 [ -n "$SAVE" ] || SAVE="$ROOT/build/save"
+AB_ENV=""
+if [ -n "$WWHD_GAMECODE_AB" ]; then
+    AB=""
+    for b in $(echo "$WWHD_GAMECODE_AB" | tr ':' ' '); do
+        [ -f "$b" ] || { echo "WWHD_GAMECODE_AB: no bundle $b" >&2; exit 1; }
+        AB="${AB:+$AB:}$(cd "$(dirname "$b")" && pwd)/$(basename "$b")"
+    done
+    AB_ENV="<key>LSEnvironment</key><dict><key>WWHD_GAMECODE_AB</key><string>$AB</string></dict>"
+fi
 TMP="$(mktemp -d)"
 mkdir -p "$TMP/c/MacOS" "$TMP/c/Resources"
 cp "$ROOT/build/rt/wwhd" "$TMP/c/MacOS/wwhd"
@@ -47,6 +58,7 @@ cat > "$TMP/c/Info.plist" <<PL
 <key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>
 <key>LSSupportsGameMode</key><true/>
 <key>GCSupportsGameMode</key><true/>
+$AB_ENV
 <key>BotWLaunch</key><dict>
 <key>game</key><string>$DUMP [Update] [0005000e$T]</string>
 <key>base</key><string>$DUMP [Game] [00050000$T]</string>

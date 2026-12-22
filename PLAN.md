@@ -1079,6 +1079,14 @@ scratch harness of Cemu's AmiiboCrypto.h on CommonCrypto agreed both ways. No re
 - `tools/bench/metal_submit_bench.mm`: submit cost follows passes, draws and textures; the number of command buffers and
   a residency set hardly matter.
 
+### 2026-12-22: registers in C locals in 9,059 more functions (town: CPU 158 -> 146 %)
+- Step 1 of `docs/translator-plan.md`, on by default (`WWHD_RECOMP_NONLEAF_FP=0` when translating: off). The functions with calls that round
+  to single precision now keep guest registers in locals too. `tools/verify/xlate_diff.py`: old and new C agree on
+  all of them.
+- In-run A/B (`WWHD_GAMECODE_AB`, `tools/gamecode_ab.sh`, `tools/bench/gamecode_ab.py`), town at 1.5x, standing still, 13
+  pairs: guest threads -1.42 ms/frame, process CPU -10.6 points, CPU energy -4.6 %/frame; frame rate no better (51.9 ->
+  51.0 fps).
+
 ## Audio investigation (parked 2026-10-11)
 Symptom: no world audio. AX stats (`WWHD_AX_STATS=1`): zero voices ever acquired outside the menu.
 Menu cursor sounds untested.

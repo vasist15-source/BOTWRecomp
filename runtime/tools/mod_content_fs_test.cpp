@@ -26,6 +26,7 @@ std::string read_cstr(uint32_t ea){return reinterpret_cast<const char*>(ptr(ea))
 void write_cstr(uint32_t ea,const std::string& s,uint32_t max){if(max){auto n=std::min<size_t>(max-1,s.size());memcpy(ptr(ea),s.data(),n);ptr(ea)[n]=0;}}
 }
 namespace threads {void block_begin(){}void block_end(){}}
+namespace perflog {void file_read(uint64_t){}}
 namespace wwatch {void host_write_begin(uint32_t,uint32_t){}void host_write_end(uint32_t,uint32_t){}}
 void fs_ss_save(ss::Writer&);void fs_ss_load(ss::Reader&);
 int32_t call(const char* name,std::initializer_list<uint32_t> args){Cpu c{};size_t i=3;for(auto a:args)c.r[i++]=a;functions().at(name)(&c);return int32_t(c.r[3]);}

@@ -10,6 +10,9 @@
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -264,7 +267,14 @@ bool load_rpx(const std::string& path, LoadedModule& out) {
 namespace dispatch {
 static constexpr uint32_t kTextBase = 0x02000000;
 static constexpr uint32_t kTextSize = 0x02400000;  // 36 MiB covers U-King.rpx .text (to 04347C2C)
-static PpcFunc* g_text_table;                        // indexed by (addr - kTextBase) / 4
+// indexed by (addr - kTextBase) / 4: the game code's functions, or another copy's (WWHD_GAMECODE_AB)
+static std::atomic<PpcFunc*> g_text_table;
+// A/B of builds of the game code in one run (translator passes, compiler flags): WWHD_GAMECODE_AB=FILE[:FILE]
+// loads one or two more copies (bundles linked against this executable: tools/gamecode_ab.sh), B and C, and
+// indirect branches (virtual calls, function pointers, callbacks, thread entries) enter the copy ab_select
+// chooses; direct calls stay in the copy they are in. g_text_tables[0] is this executable's game code, A.
+static PpcFunc* g_text_tables[3];
+static int g_text_copies = 1;
 // lock-free direct tables for import slots and host functions (called through pointers a lot)
 static constexpr uint32_t kSlotBase = 0xC0000000, kSlotSize = 0x40000;     // import stubs, 4-byte steps
 static constexpr uint32_t kHostSize = 0x80000;                              // host functions, 8-byte steps
@@ -276,8 +286,33 @@ static std::atomic<uint32_t> g_next_host{mem::kHleFuncBase};
 static std::unordered_map<uint32_t, std::string> g_host_names;
 
 void init() {
-    g_text_table = (PpcFunc*)calloc(kTextSize / 4, sizeof(PpcFunc));
+    g_text_tables[0] = (PpcFunc*)calloc(kTextSize / 4, sizeof(PpcFunc));
+    g_text_table = g_text_tables[0];
     for (unsigned i = 0; i < g_recomp_func_count; i++) set(g_recomp_funcs[i].addr, g_recomp_funcs[i].fn);
+#ifndef _WIN32
+    const char* list = getenv("WWHD_GAMECODE_AB");
+    for (std::string rest = list ? list : ""; !rest.empty() && g_text_copies < 3;) {
+        const size_t colon = rest.find(':');
+        const std::string b = rest.substr(0, colon);
+        rest = colon == std::string::npos ? "" : rest.substr(colon + 1);
+        if (b.empty()) continue;
+        void* h = dlopen(b.c_str(), RTLD_NOW | RTLD_LOCAL);
+        auto funcs = h ? (const RecompEntry*)dlsym(h, "g_recomp_funcs") : nullptr;
+        auto count = h ? (const unsigned*)dlsym(h, "g_recomp_func_count") : nullptr;
+        if (!funcs || !count || *count != g_recomp_func_count)
+            fatal("WWHD_GAMECODE_AB: %s is not a copy of this game code (%s)", b.c_str(), h ? "other functions" : dlerror());
+        for (unsigned i = 0; i < *count; i++)
+            if (funcs[i].addr != g_recomp_funcs[i].addr)
+                fatal("WWHD_GAMECODE_AB: %s is not a copy of this game code (function %u at %08X, here %08X)", b.c_str(), i,
+                      funcs[i].addr, g_recomp_funcs[i].addr);
+        PpcFunc* t = (PpcFunc*)calloc(kTextSize / 4, sizeof(PpcFunc));
+        for (unsigned i = 0; i < *count; i++)
+            if (funcs[i].addr - kTextBase < kTextSize) t[(funcs[i].addr - kTextBase) >> 2] = funcs[i].fn;
+        LOG("[gamecode-ab] game code %c from %s: %u functions; indirect branches take turns in A (this executable's) to %c",
+            'A' + g_text_copies, b.c_str(), *count, 'A' + g_text_copies);
+        g_text_tables[g_text_copies++] = t;
+    }
+#endif
     // imported functions are reachable through their import slot addresses
     for (unsigned i = 0; i < g_recomp_import_count; i++)
         if (g_recomp_imports[i].is_func) set(g_recomp_imports[i].slot, g_recomp_imports[i].fn);
@@ -285,7 +320,8 @@ void init() {
 
 void set(uint32_t addr, PpcFunc fn) {
     if (addr - kTextBase < kTextSize) {
-        g_text_table[(addr - kTextBase) >> 2] = fn;
+        for (PpcFunc* t : g_text_tables)
+            if (t) t[(addr - kTextBase) >> 2] = fn;
         return;
     }
     if (addr - kSlotBase < kSlotSize && !(addr & 3)) { g_slot_table[(addr - kSlotBase) >> 2] = fn; return; }
@@ -295,13 +331,24 @@ void set(uint32_t addr, PpcFunc fn) {
 }
 
 PpcFunc lookup(uint32_t addr) {
-    if (addr - kTextBase < kTextSize) return g_text_table[(addr - kTextBase) >> 2];
+    if (addr - kTextBase < kTextSize) return g_text_table.load(std::memory_order_relaxed)[(addr - kTextBase) >> 2];
     if (addr - kSlotBase < kSlotSize && !(addr & 3)) return g_slot_table[(addr - kSlotBase) >> 2].load(std::memory_order_relaxed);
     if (addr - mem::kHleFuncBase < kHostSize && !(addr & 7))
         return g_host_table[(addr - mem::kHleFuncBase) >> 3].load(std::memory_order_relaxed);
     std::shared_lock lk(g_other_mutex);
     auto it = g_other.find(addr);
     return it == g_other.end() ? nullptr : it->second;
+}
+
+int ab_copies() { return g_text_copies; }
+int ab_selected() {
+    PpcFunc* t = g_text_table.load(std::memory_order_relaxed);
+    for (int i = 0; i < g_text_copies; i++)
+        if (t == g_text_tables[i]) return i;
+    return 0;
+}
+void ab_select(int copy) {
+    if (copy >= 0 && copy < g_text_copies) g_text_table.store(g_text_tables[copy], std::memory_order_relaxed);
 }
 
 std::vector<std::pair<uint32_t, std::string>> host_functions() {

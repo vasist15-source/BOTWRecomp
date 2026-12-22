@@ -138,6 +138,7 @@ static uint32_t core_from_affinity(uint32_t mask, uint32_t fallback) {
 bool g_trace_msg = getenv("WWHD_TRACE_MSG") != nullptr;
 static std::mutex g_threads_mutex;
 static std::unordered_map<uint32_t, HostThread*> g_threads;  // by guest OSThread*
+static uint64_t g_exited_cpu_us = 0;  // guarded by g_threads_mutex: CPU time of the guest threads that ended
 static thread_local HostThread* t_self = nullptr;
 static thread_local Cpu* t_cpu = nullptr;
 static uint32_t g_sda_base, g_sda2_base;
@@ -395,6 +396,22 @@ void dump_threads(const char* why) {
     }
 }
 
+double guest_cpu_seconds() {
+    uint64_t us = 0;
+#ifdef __APPLE__
+    std::lock_guard<std::mutex> lk(g_threads_mutex);
+    us = g_exited_cpu_us;  // BotW ends and restarts some threads at area changes (PlacementMgr, RadarMgr, ...)
+    for (auto& [g, t] : g_threads) {
+        if (!t->mach) continue;
+        thread_basic_info_data_t info;
+        mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(t->mach, THREAD_BASIC_INFO, (thread_info_t)&info, &cnt) == KERN_SUCCESS)
+            us += (uint64_t)info.user_time.seconds * 1000000 + info.user_time.microseconds +
+                  (uint64_t)info.system_time.seconds * 1000000 + info.system_time.microseconds;
+    }
+#endif
+    return us / 1e6;
+}
 void report_sched() {
     static auto last = std::chrono::steady_clock::now();
     auto now = std::chrono::steady_clock::now();
@@ -677,6 +694,15 @@ static void* thread_main(void* p) {
         rv = e.value;
     }
     core_release(ht);
+#ifdef __APPLE__
+    {  // its CPU time stays in guest_cpu_seconds()
+        timespec ts{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        std::lock_guard<std::mutex> lk(g_threads_mutex);
+        g_exited_cpu_us += (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
+        ht->mach = 0;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(ht->m);
         ht->exited = true;

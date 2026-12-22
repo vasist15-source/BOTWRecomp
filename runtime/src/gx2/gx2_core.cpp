@@ -40,6 +40,7 @@
 #include "../aspect.h"
 #include "../same_bytes.h"
 #include "gfx/renderer.h"
+#include "perf_log.h"
 #include "platform/perf_hint.h"
 #include "render_prof.h"
 #include "draw_run_census.h"
@@ -1430,6 +1431,7 @@ HLE(gx2, GX2SwapScanBuffers) {
         if (watch && g_swap_count > 3600) std::call_once(started, [] { std::thread(freeze_watchdog).detach(); });
     }
     perf::game_frame();  // the overlay's Game CPU: this thread's CPU time per submitted frame
+    perflog::game_frame(g_draws_executed.load(std::memory_order_relaxed));  // [perf] and [load] lines
     // save states are taken and loaded here: the thread that submits frames calls this once a frame from
     // the same place (Wind Waker's per-frame hook, savestate.cpp's anchor, never runs in BotW)
     ss::service(c);

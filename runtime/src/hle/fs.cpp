@@ -15,6 +15,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "../perf_log.h"
 #include "../runtime.h"
 #include "../write_watch.h"
 #include "../mods/content.h"
@@ -262,6 +263,7 @@ HLE(coreinit, FSReadFile) {
         wwatch::HostWrite w(dst, (uint32_t)std::min<uint64_t>((uint64_t)size * count, 0x100000000ull - dst));
         n = fread(mem::ptr(dst), 1, (size_t)size * count, f);
     }
+    perflog::file_read(n);  // [load] lines
     ret(c, (uint32_t)(n / size));
 }
 

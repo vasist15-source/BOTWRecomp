@@ -144,6 +144,14 @@ _C_USE = re.compile(r"\b(\w+)\(c\b")
 _NL_ALLOWED = {"cr_set_s", "cr_set_u", "cr_set_f", "cr_set_s_m", "cr_set_u_m", "cr_set_f_m", "cr0_rc", "cr0_rc_m",
                "psq_load_l", "psq_store_l", "ppc_mfcr", "ppc_mtcrf", "ppc_fctiw", "ppc_lwarx", "ppc_stwcx",
                "ppc_mfxer", "ppc_mtxer", "ppc_cr_read", "ppc_dispatch", "ppc_trap", "ppc_unimplemented"}
+# Also functions with single-precision arithmetic (docs/translator-plan.md step 1; WWHD_RECOMP_NONLEAF_FP=0: not).
+# ppc_to_single(c, x) (the FPSCR.NI rounding, 104a2aa) came after this pass and only reads c->fpscr, which no
+# local caches, but it was not on the list above, so every function with calls and fadds/fmuls/ps_* kept the
+# struct form: 9,059 functions, 46 % of the game code's samples in the 2026-11-10 town profile. In-run A/B in a
+# town (2026-12-22): guest threads -1.4 ms/frame, CPU -10.6 points. WWHD_RECOMP_PLAIN=1 turns it off too.
+NONLEAF_FP = os.environ.get("WWHD_RECOMP_NONLEAF_FP", "1") != "0" and os.environ.get("WWHD_RECOMP_PLAIN") != "1"
+if NONLEAF_FP:
+    _NL_ALLOWED = _NL_ALLOWED | {"ppc_to_single"}
 
 
 _ASSIGN_R = re.compile(r"\br(\d+)\s*(?:=(?!=)|\|=)|&r(\d+)\b")
