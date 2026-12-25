@@ -1,0 +1,32 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "The Legend of Zelda: Breath of the Wild",
+  "wikidata": "Q17185964",
+  "system": "Wii U",
+  "type": "recomp",
+  "original": [
+    {
+      "region": "USA",
+      "revision": "1.5.0 (update v208)",
+      "serial": "WUP-P-ALZE",
+      "sha1": "5650b6a81832778fa5c5b31d5a1efb9c48a652b5"
+    },
+    {
+      "region": "Europe",
+      "revision": "1.5.0 (update v208)",
+      "sha1": "5650b6a81832778fa5c5b31d5a1efb9c48a652b5"
+    }
+  ],
+  "project": "BOTWRecomp",
+  "status": "released",
+  "targets": ["macOS"],
+  "toolchain": "ZeldaWWHDRecomp",
+  "approach": "Static recompilation of the PowerPC code to C, with Cafe OS reimplemented natively and GX2 graphics on Metal",
+  "maintainers": [
+    { "name": "vasist15-source", "link": "https://github.com/vasist15-source" }
+  ],
+  "links": [
+    { "label": "BotW Save Converter (Wii U and Switch)", "url": "https://vasist15-source.github.io/botw-save-converter/" }
+  ],
+  "notes": "Fully playable on Apple Silicon Macs, with sound, cutscenes, saving, the DLC, controllers and content mods, at 30, 60, 120 fps or uncapped. Some stutter the first time a new effect is drawn. The installer builds the game from your own dump: base game plus update v208, DLC optional. The sha1 is that of the update's code/U-King.rpx. The European release is not play-tested yet."
+}
